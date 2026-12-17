@@ -1,8 +1,16 @@
---[[ YantoHub v3.7 - Delta Compatible
-- Hapus goto/::label:: (Luau tidak mendukung) -> diganti if包裹
-- gethui fallback: gethui -> CoreGui -> PlayerGui
-- InputHoldBegin/End prioritas, fireproximityprompt fallback single-arg
-- setclipboard/toclipboard fallback
+--[[ YantoHub v3.7 FIXED - Delta Compatible
+- Hapus goto/::label::, gethui fallback, InputHoldBegin/End prioritas
+- FIX #1: Noclip speed via State.dynamicSpeedNow
+- FIX #2: Infinite carry loop (place prompt check)
+- FIX #3: Scan spam delay (no_pack -> 2.5s)
+- FIX #4: hasBegin check + failed method cache
+- FIX #5: autoTeleport toggle aktif
+- FIX: escape skip kalau dekat home
+- FIX: fpsBoost PlayerAdded
+- FIX: preview _frame -> previewFrames
+- FIX: CanvasSize auto
+- FIX: track semua button
+- FIX: cleanup lebih aman
 ]]
 
 local Players = game:GetService("Players")
@@ -18,7 +26,7 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v3.7 (Delta Compatible)...")
+print("[YantoHub] Loading v3.7 FIXED (Delta Compatible)...")
 
 -- ============================================================
 -- SETTINGS & STATE
@@ -304,20 +312,22 @@ local function getPromptWorldPos(prompt)
     return nil
 end
 
--- Delta: InputHoldBegin/End prioritas, fireproximityprompt single-arg fallback
+-- FIX #4: track failed methods per prompt
+local failedPromptMethods = setmetatable({}, { __mode = "k" })
+
 local function triggerPrompt(prompt, stillRoot)
     if not prompt or not prompt.Parent then return false, "gone" end
     pcall(function() prompt.RequiresLineOfSight = false end)
     local hold = prompt.HoldDuration or 0
-    local method = "none"
+    local failed = failedPromptMethods[prompt] or {}
 
-    local hasBegin = pcall(function() return prompt.InputHoldBegin ~= nil end)
-    if hasBegin then
+    -- FIX: hasBegin proper check (pcall returns 2 values)
+    local okH, hasBegin = pcall(function() return prompt.InputHoldBegin ~= nil end)
+    if okH and hasBegin and not failed["manual_hold"] then
         local okB = pcall(function() prompt:InputHoldBegin() end)
         if okB then
-            method = "manual_hold"
             local startT = tick()
-            while tick() - startT < hold + 0.2 do
+            while alive and tick() - startT < hold + 0.2 do
                 if stillRoot then
                     pcall(function()
                         stillRoot.AssemblyLinearVelocity = Vector3.zero
@@ -327,19 +337,19 @@ local function triggerPrompt(prompt, stillRoot)
                 task.wait(0.05)
             end
             pcall(function() prompt:InputHoldEnd() end)
-            return true, method
+            return true, "manual_hold"
         end
     end
 
-    if type(fireproximityprompt) == "function" then
+    if type(fireproximityprompt) == "function" and not failed["fpp_single"] then
         local okA = pcall(function() fireproximityprompt(prompt) end)
         if okA then return true, "fpp_single" end
     end
-    if type(fireprompt) == "function" then
+    if type(fireprompt) == "function" and not failed["fireprompt"] then
         local okC = pcall(function() fireprompt(prompt) end)
         if okC then return true, "fireprompt" end
     end
-    return false, method
+    return false, "none"
 end
 
 local function findPlacePrompt()
@@ -424,20 +434,12 @@ local function isCarryingPack()
 end
 
 -- ============================================================
--- COLLECT & SCAN
+-- COLLECT & SCAN (FIX: hanya SpawnedPacks, tidak scan Plots)
 -- ============================================================
 local function collectPacks()
     local list = {}
     local function add(obj, origin)
         if obj:IsA("Model") or obj:IsA("BasePart") then list[#list + 1] = { obj = obj, origin = origin } end
-    end
-    local plots = workspace:FindFirstChild("Plots")
-    if plots then
-        for _, plot in ipairs(plots:GetChildren()) do
-            local pm = plot:FindFirstChild("PlotModel")
-            local pp = pm and pm:FindFirstChild("PlacedPacks")
-            if pp then for _, c in ipairs(pp:GetChildren()) do add(c, "plot") end end
-        end
     end
     local gameFolder = workspace:FindFirstChild("Game")
     local packs = gameFolder and gameFolder:FindFirstChild("Packs")
@@ -531,18 +533,19 @@ local function scanPacks()
             if not pos then stats.nopos = stats.nopos + 1
             elseif (pos - root.Position).Magnitude > Settings.maxDistance then stats.far = stats.far + 1
             else
-                local prompt, isEn = getStealPrompt(obj, root.Position)
-                if not prompt then stats.noprompt = stats.noprompt + 1
+                -- FIX: rarity filter dulu (cheap, cached) sebelum prompt lookup (mahal)
+                local info = extractPackInfo(obj)
+                local score = getRarityScore(info.rarity)
+                if info.rarity then
+                    if score > minScore then stats.rar = stats.rar + 1; skip = true end
                 else
-                    local info = extractPackInfo(obj)
-                    local score = getRarityScore(info.rarity)
-                    if info.rarity then
-                        if score > minScore then stats.rar = stats.rar + 1; skip = true end
+                    if not Settings.unknownOK then stats.norar = stats.norar + 1; skip = true
+                    else score = 998 end
+                end
+                if not skip then
+                    local prompt, isEn = getStealPrompt(obj, root.Position)
+                    if not prompt then stats.noprompt = stats.noprompt + 1
                     else
-                        if not Settings.unknownOK then stats.norar = stats.norar + 1; skip = true
-                        else score = 998 end
-                    end
-                    if not skip then
                         if not isEn then stats.dis = stats.dis + 1 end
                         stats.ok = stats.ok + 1
                         out[#out + 1] = { obj=obj, prompt=prompt, promptEnabled=isEn, info=info, score=score, dist=(pos-root.Position).Magnitude, origin=e.origin }
@@ -573,7 +576,7 @@ end
 local function step(name, detail) State.lastStep = name; State.lastStepDetail = tostring(detail or "") end
 
 -- ============================================================
--- RUN NOCLIP
+-- RUN NOCLIP (FIX #1: pakai State.dynamicSpeedNow)
 -- ============================================================
 local function runNoclipTo(targetPos, opts)
     opts = opts or {}
@@ -583,6 +586,11 @@ local function runNoclipTo(targetPos, opts)
     local speed = opts.speed or math.max(getRunSpeed(), Settings.noclipSpeed or 800)
     local maxTime = opts.maxTime or 15
     local minTravel = opts.minTravel or 0
+
+    -- FIX #1: set dynamic speed agar Heartbeat tidak override
+    local prevDynamic = State.dynamicSpeedNow
+    State.dynamicSpeedNow = speed
+
     State.standstill = false; setNoclip(true)
     pcall(function() hum.WalkSpeed = speed; hum.AutoRotate = true; root.Anchored = false end)
     local startPos = root.Position; local maxTravel = 0; local startT = tick()
@@ -608,15 +616,20 @@ local function runNoclipTo(targetPos, opts)
         else stuck = 0 end
         lastPos = cur; task.wait(0.05)
     end
-    setNoclip(false); task.wait(0.15)
+
+    setNoclip(false)
+    -- FIX: reset dynamic speed dulu sebelum wait
+    State.dynamicSpeedNow = prevDynamic
+    task.wait(0.15)
     pcall(function() if hum then hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end end)
+
     if targetPos and (targetPos - root.Position).Magnitude > 20 then return false, "not_reached", maxTravel end
     if minTravel > 0 and maxTravel < minTravel then return false, "short_" .. math.floor(maxTravel), maxTravel end
     return true, "ok", maxTravel
 end
 
 -- ============================================================
--- ENTER BASE NATURAL
+-- ENTER BASE NATURAL (FIX #5: cek autoTeleport)
 -- ============================================================
 local function enterBaseNatural(homePos)
     local root = getRootPart(); local hum = getHumanoid()
@@ -624,7 +637,8 @@ local function enterBaseNatural(homePos)
     if hum.Health <= 0 then return false, "dead" end
     local cur = root.Position; local toHome = homePos - cur
     local distHome = toHome.Magnitude
-    if distHome > Settings.entryTpDist + 20 then
+    -- FIX #5: teleport hanya jika autoTeleport aktif
+    if Settings.autoTeleport and distHome > Settings.entryTpDist + 20 then
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
         setNoclip(false)
         pcall(function() root.CFrame = CFrame.new(tpTarget + Vector3.new(0, 5, 0)); root.AssemblyLinearVelocity = Vector3.zero end)
@@ -665,7 +679,7 @@ local function verifyPackDelivered(pack, waitTime)
 end
 
 -- ============================================================
--- STEAL UTAMA
+-- STEAL UTAMA (FIX #2: place prompt check early)
 -- ============================================================
 local function getPackBottomPos(pack)
     if not pack then return nil end
@@ -676,8 +690,14 @@ local function getPackBottomPos(pack)
 end
 
 local function performStealFull()
+    -- FIX #2: cek place prompt dulu kalau sedang carry
     if isCarryingPack() then
         local homePos = getHomePos(); if not homePos then return false, "carry_no_home" end
+        local placePCheck = findPlacePrompt()
+        if not placePCheck then
+            step("CARRY_NO_PLACE", "abort - tidak ada place prompt di plot")
+            return false, "carry_no_place_prompt"
+        end
         step("ALREADY_CARRY", "escape run")
         local okA, rA = enterBaseNatural(homePos)
         local placeP = findPlacePrompt()
@@ -701,7 +721,8 @@ local function performStealFull()
 
     local root = getRootPart(); if not root then return false, "no_root" end
     local distToPack = (standTarget - root.Position).Magnitude
-    if distToPack > Settings.approachTpDist + 20 then
+    -- FIX #5: teleport hanya jika autoTeleport aktif
+    if Settings.autoTeleport and distToPack > Settings.approachTpDist + 20 then
         local dirToPack = (standTarget - root.Position).Unit
         local tpPoint = standTarget - dirToPack * Settings.approachTpDist
         setNoclip(false)
@@ -724,7 +745,7 @@ local function performStealFull()
     local hum = getHumanoid(); if not hum or hum.Health <= 0 then State.standstill = false; return false, "no_char" end
 
     local settleT = 0
-    while settleT < 1.5 do
+    while alive and settleT < 1.5 do
         local st = hum:GetState()
         if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Landed or st == Enum.HumanoidStateType.RunningNoPhysics then break end
         task.wait(0.05); settleT = settleT + 0.05
@@ -734,7 +755,7 @@ local function performStealFull()
     local maxDist = prompt.MaxActivationDistance or 10
     local promptNow = prompt; local enabledNow = promptNow and promptNow.Enabled
     local waitStart = tick(); local waitLimit = Settings.standStillTime + 3.0
-    while tick() - waitStart < waitLimit do
+    while alive and tick() - waitStart < waitLimit do
         pcall(function() hum.WalkSpeed = 0; hum:Move(Vector3.zero, true); root.AssemblyLinearVelocity = Vector3.zero; root.AssemblyAngularVelocity = Vector3.zero end)
         if not promptNow or not promptNow.Parent then promptNow = getStealPrompt(pack, root.Position) end
         enabledNow = promptNow and promptNow.Enabled or false
@@ -756,7 +777,7 @@ local function performStealFull()
 
     local carried, carryMethod = false, "none"
     local verifyStart = tick(); local verifyTimeout = holdTime + 5.0
-    while tick() - verifyStart < verifyTimeout do
+    while alive and tick() - verifyStart < verifyTimeout do
         pcall(function() hum.WalkSpeed = 0; root.AssemblyLinearVelocity = Vector3.zero end)
         local okC, meth = verifyCarried(pack, origPos)
         if okC then carried = true; carryMethod = meth or "?"; break end
@@ -764,19 +785,35 @@ local function performStealFull()
     end
     State.lastCarryMethod = carryMethod
     step("CARRY_VERIFY", tostring(carried) .. "|" .. tostring(carryMethod))
-    if not carried then State.standstill = false; failedUntil[pack] = tick() + 15; return false, "steal_failed_" .. tostring(method) end
+    if not carried then
+        State.standstill = false
+        failedUntil[pack] = tick() + 15
+        -- FIX #4: catat method yang gagal agar retry pakai method lain
+        if method and method ~= "none" and method ~= "gone" then
+            local fm = failedPromptMethods[promptNow] or {}
+            fm[method] = true
+            failedPromptMethods[promptNow] = fm
+        end
+        return false, "steal_failed_" .. tostring(method)
+    end
 
     State.standstill = false
     local homePos = getHomePos(); if not homePos then step("NO_HOME", "cannot escape without home"); return false, "no_home" end
 
+    -- FIX: skip escape kalau sudah dekat home
     if Settings.noclipEscape then
         local curPos = root.Position; local toHome = homePos - curPos
-        local dirHome = toHome.Magnitude > 0.1 and toHome.Unit or Vector3.new(1, 0, 0)
-        local escapeTarget = curPos + dirHome * Settings.runTargetStuds
-        step("ESCAPE_NOCLIP_RUN", "studs=" .. tostring(Settings.runTargetStuds))
-        local okE, rE, trE = runNoclipTo(escapeTarget, { speed = math.max(getRunSpeed(), Settings.noclipSpeed or 800), maxTime = 10, minTravel = Settings.runTargetStuds * 0.7 })
-        step("ESCAPE_RESULT", tostring(rE) .. " travelled=" .. math.floor(trE or 0))
-        if not okE and (trE or 0) < Settings.runTargetStuds * 0.5 then step("ESCAPE_SHORT", "aborting"); return false, "escape_short:" .. math.floor(trE or 0) end
+        local distHomeNow = toHome.Magnitude
+        if distHomeNow <= Settings.runTargetStuds * 0.5 then
+            step("ESCAPE_SKIP", "near home dist=" .. math.floor(distHomeNow))
+        else
+            local dirHome = distHomeNow > 0.1 and toHome.Unit or Vector3.new(1, 0, 0)
+            local escapeTarget = curPos + dirHome * Settings.runTargetStuds
+            step("ESCAPE_NOCLIP_RUN", "studs=" .. tostring(Settings.runTargetStuds))
+            local okE, rE, trE = runNoclipTo(escapeTarget, { speed = math.max(getRunSpeed(), Settings.noclipSpeed or 800), maxTime = 10, minTravel = Settings.runTargetStuds * 0.7 })
+            step("ESCAPE_RESULT", tostring(rE) .. " travelled=" .. math.floor(trE or 0))
+            if not okE and (trE or 0) < Settings.runTargetStuds * 0.5 then step("ESCAPE_SHORT", "aborting"); return false, "escape_short:" .. math.floor(trE or 0) end
+        end
     end
 
     local okB, rB = enterBaseNatural(homePos)
@@ -787,7 +824,7 @@ local function performStealFull()
     else step("PLACE_NO_PROMPT", "no place prompt") end
 
     local placeStart = tick()
-    while tick() - placeStart < 3.0 do if not isCarryingPack() then break end; task.wait(0.15) end
+    while alive and tick() - placeStart < 3.0 do if not isCarryingPack() then break end; task.wait(0.15) end
 
     step("WAIT_SYNC", tostring(Settings.postPlaceWait) .. "s")
     State.standstill = true
@@ -809,7 +846,7 @@ local function performStealFull()
 end
 
 -- ============================================================
--- AUTO STEAL LOOP
+-- AUTO STEAL LOOP (FIX #3: delay lebih panjang kalau no_pack)
 -- ============================================================
 task.spawn(function()
     while alive do
@@ -817,8 +854,18 @@ task.spawn(function()
             State.busy = true; State.mode = "STEAL"
             local ok, a, b = pcall(performStealFull)
             State.busy = false
-            if ok then State.lastReason = tostring(b or a); task.wait(a and Settings.stealDelay or 0.7)
-            else State.lastReason = "error:" .. tostring(a); task.wait(1.5) end
+            if ok then
+                State.lastReason = tostring(b or a)
+                local success = (a == true)
+                local delay = success and Settings.stealDelay or 0.7
+                if b == "no_pack" then delay = 2.5 end
+                if b == "carry_no_place_prompt" then delay = 3.0 end
+                if b == "no_place_prompt" then delay = 3.0 end
+                task.wait(delay)
+            else
+                State.lastReason = "error:" .. tostring(a)
+                task.wait(1.5)
+            end
         else task.wait(0.35) end
     end
 end)
@@ -828,18 +875,19 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v3.7 ==")
+    add("== YantoHub Debug v3.7 FIXED ==")
     add(string.format("PlaceId %s | mode %s | busy %s | minRarity %s | unknownOK %s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
     local own = getOwnPlot(); add("OwnPlot: " .. (own and own:GetFullName() or "nil"))
     add("Best: " .. tostring(State.lastBestPath))
     local home = getHomePos(); add("Home: " .. (home and fmtVec(home) or "nil"))
-    add(string.format("Carrying: %s | carryMethod: %s | runSpeed: %d | noclipSpd: %d", tostring(isCarryingPack()), tostring(State.lastCarryMethod), getRunSpeed(), Settings.noclipSpeed))
+    local placeP = findPlacePrompt()
+    add("PlacePrompt: " .. (placeP and placeP:GetFullName() or "nil"))
+    add(string.format("Carrying: %s | carryMethod: %s | runSpeed: %d | noclipSpd: %d | dynSpd: %d", tostring(isCarryingPack()), tostring(State.lastCarryMethod), getRunSpeed(), Settings.noclipSpeed, State.dynamicSpeedNow))
     add(string.format("STEP: %s | detail: %s", tostring(State.lastStep), tostring(State.lastStepDetail)))
     add("lastReason: " .. tostring(State.lastReason))
-    add("TouchedSummary: " .. tostring(State.lastTouchedSummary))
-    add(string.format("Settings: noclipApproach=%s noclipEscape=%s runStuds=%d approachTp=%d entryTp=%d", tostring(Settings.noclipApproach), tostring(Settings.noclipEscape), Settings.runTargetStuds, Settings.approachTpDist, Settings.entryTpDist))
+    add(string.format("Settings: noclipApproach=%s noclipEscape=%s autoTP=%s runStuds=%d approachTp=%d entryTp=%d", tostring(Settings.noclipApproach), tostring(Settings.noclipEscape), tostring(Settings.autoTeleport), Settings.runTargetStuds, Settings.approachTpDist, Settings.entryTpDist))
     local list = scanPacks()
     add("-- Kandidat (maks 8) --")
     for i = 1, math.min(8, #list) do
@@ -850,23 +898,23 @@ function env.YantoDebug()
 end
 
 -- ============================================================
--- FPS BOOST
+-- FPS BOOST (FIX: PlayerAdded untuk late-join)
 -- ============================================================
 local fpsApplied = {}
-local function applyFPSBoostToOthers(on)
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer and p.Character then
-            for _, d in ipairs(p.Character:GetDescendants()) do
-                if d:IsA("BasePart") or d:IsA("Decal") then
-                    if on then
-                        if not fpsApplied[d] then
-                            fpsApplied[d] = { obj = d, old = d.LocalTransparencyModifier }
-                            pcall(function() d.LocalTransparencyModifier = 1 end)
-                        end
-                    end
-                end
+local function applyFPSBoostToChar(char)
+    if not char then return end
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") or d:IsA("Decal") then
+            if not fpsApplied[d] then
+                fpsApplied[d] = { obj = d, old = d.LocalTransparencyModifier }
+                pcall(function() d.LocalTransparencyModifier = 1 end)
             end
         end
+    end
+end
+local function applyFPSBoostToOthers(on)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then applyFPSBoostToChar(p.Character) end
     end
 end
 local function restoreFPSBoost()
@@ -874,32 +922,104 @@ local function restoreFPSBoost()
     fpsApplied = {}
 end
 
+-- FIX: handle player yang join belakangan
+track(Players.PlayerAdded:Connect(function(p)
+    if p == LocalPlayer then return end
+    track(p.CharacterAdded:Connect(function(char)
+        if Settings.fpsBoost then
+            task.wait(1)
+            if Settings.fpsBoost then applyFPSBoostToChar(char) end
+        end
+    end))
+    if p.Character and Settings.fpsBoost then applyFPSBoostToChar(p.Character) end
+end))
+
 -- ============================================================
--- PREVIEW (NO GOTO! pakai if包裹)
+-- PREVIEW (FIX: previewFrames table, tidak _frame di BillboardGui)
 -- ============================================================
 local previewLabels = {}
+local previewFrames = {}
+
 local function previewAnchor(pack)
     if pack:IsA("BasePart") then return pack end
     if pack:IsA("Model") then return pack.PrimaryPart or pack:FindFirstChildWhichIsA("BasePart", true) end
     return nil
 end
+
 local function clearPreviews()
-    for pack, bg in pairs(previewLabels) do pcall(function() bg:Destroy() end); previewLabels[pack] = nil end
+    for pack, bg in pairs(previewLabels) do
+        pcall(function()
+            if bg then bg:Destroy() end
+        end)
+        previewLabels[pack] = nil
+        previewFrames[pack] = nil
+    end
 end
+
 local function updatePreviewLabel(pack, info)
-    local anchor = previewAnchor(pack); if not anchor then return end
+    local anchor = previewAnchor(pack)
+    if not anchor then return end
+
     local bg = previewLabels[pack]
-    if not bg then
-        bg = Instance.new("BillboardGui"); bg.Name = "YantoPreview"; bg.Size = UDim2.new(0, 180, 0, 55); bg.StudsOffset = Vector3.new(0, 3, 0); bg.AlwaysOnTop = true; bg.Adornee = anchor; bg.Parent = anchor
-        local frame = mk("Frame", { Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Theme.Card, BackgroundTransparency = 0.15 }, bg)
-        corner(frame, 6); stroke(frame, Theme.Outline, 0.3, 1)
-        mk("TextLabel", { Name = "Unit", Size = UDim2.new(1, -8, 0, 18), Position = UDim2.new(0, 4, 0, 2), BackgroundTransparency = 1, TextColor3 = Theme.Text, TextScaled = true, Text = info.unit or "?" }, frame)
-        mk("TextLabel", { Name = "Rarity", Size = UDim2.new(1, -8, 0, 16), Position = UDim2.new(0, 4, 0, 20), BackgroundTransparency = 1, TextColor3 = Theme.Accent, TextScaled = true, Text = "Rarity: " .. (info.rarity or "?") }, frame)
-        mk("TextLabel", { Name = "Money", Size = UDim2.new(1, -8, 0, 16), Position = UDim2.new(0, 4, 0, 36), BackgroundTransparency = 1, TextColor3 = Theme.Ok, TextScaled = true, Text = tostring(info.income or "?") }, frame)
-        previewLabels[pack] = bg; bg._frame = frame
+    local frame = previewFrames[pack]
+
+    if not bg or not bg.Parent then
+        bg = Instance.new("BillboardGui")
+        bg.Name = "YantoPreview"
+        bg.Size = UDim2.new(0, 180, 0, 55)
+        bg.StudsOffset = Vector3.new(0, 3, 0)
+        bg.AlwaysOnTop = true
+        bg.Adornee = anchor
+        bg.Parent = anchor
+
+        frame = mk("Frame", {
+            Size = UDim2.new(1, 0, 1, 0),
+            BackgroundColor3 = Theme.Card,
+            BackgroundTransparency = 0.15
+        }, bg)
+
+        corner(frame, 6)
+        stroke(frame, Theme.Outline, 0.3, 1)
+
+        mk("TextLabel", {
+            Name = "Unit",
+            Size = UDim2.new(1, -8, 0, 18),
+            Position = UDim2.new(0, 4, 0, 2),
+            BackgroundTransparency = 1,
+            TextColor3 = Theme.Text,
+            TextScaled = true,
+            Text = info.unit or "?"
+        }, frame)
+
+        mk("TextLabel", {
+            Name = "Rarity",
+            Size = UDim2.new(1, -8, 0, 16),
+            Position = UDim2.new(0, 4, 0, 20),
+            BackgroundTransparency = 1,
+            TextColor3 = Theme.Accent,
+            TextScaled = true,
+            Text = "Rarity: " .. (info.rarity or "?")
+        }, frame)
+
+        mk("TextLabel", {
+            Name = "Money",
+            Size = UDim2.new(1, -8, 0, 16),
+            Position = UDim2.new(0, 4, 0, 36),
+            BackgroundTransparency = 1,
+            TextColor3 = Theme.Ok,
+            TextScaled = true,
+            Text = tostring(info.income or "?")
+        }, frame)
+
+        previewLabels[pack] = bg
+        previewFrames[pack] = frame
     else
-        local frame = bg._frame
-        if frame then frame.Unit.Text = info.unit or "?"; frame.Rarity.Text = "Rarity: " .. (info.rarity or "?"); frame.Money.Text = tostring(info.income or "?") end
+        local unitLabel = frame:FindFirstChild("Unit")
+        local rarityLabel = frame:FindFirstChild("Rarity")
+        local moneyLabel = frame:FindFirstChild("Money")
+        if unitLabel then unitLabel.Text = info.unit or "?" end
+        if rarityLabel then rarityLabel.Text = "Rarity: " .. (info.rarity or "?") end
+        if moneyLabel then moneyLabel.Text = tostring(info.income or "?") end
     end
 end
 
@@ -907,7 +1027,11 @@ task.spawn(function()
     while alive do
         local skipPreview = State.busy or tick() < State.postTpCooldown
         for pack, bg in pairs(previewLabels) do
-            if not pack or not pack.Parent then pcall(function() bg:Destroy() end); previewLabels[pack] = nil end
+            if not pack or not pack.Parent then
+                pcall(function() bg:Destroy() end)
+                previewLabels[pack] = nil
+                previewFrames[pack] = nil
+            end
         end
         if Settings.previewPack and not skipPreview then
             local minScore = getRarityScore(Settings.stealMin)
@@ -937,7 +1061,7 @@ task.spawn(function()
 end)
 
 -- ============================================================
--- UI (Delta-safe parent fallback)
+-- UI
 -- ============================================================
 local gui
 do
@@ -961,8 +1085,9 @@ do
     mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v3.7", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
-    closeBtn.MouseButton1Click:Connect(function() win.Visible = false end)
-    toggle.MouseButton1Click:Connect(function() win.Visible = not win.Visible end)
+    -- FIX: track semua button
+    track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
+    track(toggle.MouseButton1Click:Connect(function() win.Visible = not win.Visible end))
 
     local body = mk("ScrollingFrame", { Name = "Body", Size = UDim2.new(1, -16, 1, -88), Position = UDim2.new(0, 8, 0, 48), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 1000), ZIndex = 6 }, win)
 
@@ -975,18 +1100,18 @@ do
         mk("TextLabel", { Size = UDim2.new(1, -76, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = label, TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 8 }, btn)
         local stateLbl = mk("TextLabel", { Size = UDim2.new(0, 56, 0, 22), Position = UDim2.new(1, -64, 0.5, -11), BackgroundColor3 = Settings[key] and Theme.Ok or Theme.Bad, Text = Settings[key] and "ON" or "OFF", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 8 }, btn)
         corner(stateLbl, 5)
-        btn.MouseButton1Click:Connect(function()
+        track(btn.MouseButton1Click:Connect(function()
             Settings[key] = not Settings[key]
             stateLbl.Text = Settings[key] and "ON" or "OFF"
             stateLbl.BackgroundColor3 = Settings[key] and Theme.Ok or Theme.Bad
             if onChange then pcall(onChange) end
-        end)
+        end))
     end
     local function addButton(label, color, onClick)
         local cy = nextY(32)
         local btn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 32), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = color or Theme.Accent2, Text = label, TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, body)
         corner(btn, 6)
-        btn.MouseButton1Click:Connect(function() task.spawn(onClick) end)
+        track(btn.MouseButton1Click:Connect(function() task.spawn(onClick) end))
     end
 
     -- rarity selector
@@ -1005,8 +1130,8 @@ do
             idx = idx + dir; if idx < 1 then idx = #RARITY_ORDER end; if idx > #RARITY_ORDER then idx = 1 end
             Settings.stealMin = RARITY_ORDER[idx]; valLbl.Text = Settings.stealMin
         end
-        left.MouseButton1Click:Connect(function() updateRarity(-1) end)
-        right.MouseButton1Click:Connect(function() updateRarity(1) end)
+        track(left.MouseButton1Click:Connect(function() updateRarity(-1) end))
+        track(right.MouseButton1Click:Connect(function() updateRarity(1) end))
     end
 
     addToggle("Auto Steal", "autoSteal", function() State.lastReason = Settings.autoSteal and "started" or "stopped" end)
@@ -1016,7 +1141,7 @@ do
     addToggle("Preview All (berat)", "previewAll")
     addToggle("Anti-AFK", "antiAfk")
     addToggle("Unknown OK", "unknownOK")
-    addToggle("Auto Run->Entry->Place", "autoTeleport")
+    addToggle("Auto Run->Entry->Place (TP)", "autoTeleport")
     addToggle("Lock Speed", "lockSpeed", function() applySpeedForce() end)
     addToggle("Speed x2", "speedX2", function() applySpeedForce() end)
     addToggle("FPS Boost (hide others)", "fpsBoost", function() if Settings.fpsBoost then applyFPSBoostToOthers(true) else restoreFPSBoost() end end)
@@ -1041,7 +1166,7 @@ do
         for i, p in ipairs(presets) do
             local b = mk("TextButton", { Size = UDim2.new(0.24, 0, 1, 0), Position = UDim2.new((i - 1) * 0.253, 0, 0, 0), BackgroundColor3 = Theme.Input, Text = "Spd " .. p[1], TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
             corner(b, 5)
-            b.MouseButton1Click:Connect(function() Settings.walkSpeed = p[2]; Settings.lockSpeed = true; applySpeedForce() end)
+            track(b.MouseButton1Click:Connect(function() Settings.walkSpeed = p[2]; Settings.lockSpeed = true; applySpeedForce() end))
         end
     end
 
@@ -1053,12 +1178,15 @@ do
         task.spawn(function()
             while alive do
                 if dbgBox and dbgBox.Parent then
-                    dbgBox.Text = string.format("STEP: %s\n  detail: %s\nreason: %s\ncarry: %s|%s\nnoclip: %s | runStuds: %d", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(State.noclipActive), Settings.runTargetStuds)
+                    dbgBox.Text = string.format("STEP: %s\n  detail: %s\nreason: %s\ncarry: %s|%s\nnoclip: %s | dynSpd: %d | runStuds: %d", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(State.noclipActive), State.dynamicSpeedNow, Settings.runTargetStuds)
                 end
                 task.wait(0.4)
             end
         end)
     end
+
+    -- FIX: CanvasSize otomatis
+    body.CanvasSize = UDim2.new(0, 0, 0, y + 110)
 
     local statusLbl = mk("TextLabel", { Name = "Status", Size = UDim2.new(1, -16, 0, 34), Position = UDim2.new(0, 8, 1, -38), BackgroundColor3 = Theme.Card, Text = "IDLE | -", TextColor3 = Theme.Muted, TextScaled = true, ZIndex = 7 }, win)
     corner(statusLbl, 6)
@@ -1071,12 +1199,31 @@ do
         end
     end)
 
+    -- FIX: cleanup lebih aman
     env.__YantoSAAPCleanup = function()
+        if not alive then return end
         alive = false
-        for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
-        clearPreviews(); restoreFPSBoost()
-        pcall(function() gui:Destroy() end)
+
+        for i = #connections, 1, -1 do
+            local connection = connections[i]
+            if connection then
+                pcall(function() connection:Disconnect() end)
+            end
+            connections[i] = nil
+        end
+
+        pcall(clearPreviews)
+        pcall(restoreFPSBoost)
+
+        if gui then
+            pcall(function() gui:Destroy() end)
+            gui = nil
+        end
+
+        State.busy = false
+        State.standstill = false
+        State.noclipActive = false
     end
 end
 
-print("[YantoHub] v3.7 loaded (Delta Compatible).")
+print("[YantoHub] v3.7 FIXED loaded (Delta Compatible).")
