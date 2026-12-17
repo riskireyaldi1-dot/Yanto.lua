@@ -1875,4 +1875,238 @@ local function updatePreviewLabel(pack, info)
             BackgroundTransparency = 1,
             TextColor3 = Theme.Ok,
             TextScaled = true,
-            Text = tostring(info.
+            Text = tostring(info.income or "?")
+        }, frame)
+
+        previewLabels[pack] = bg
+        previewFrames[pack] = frame
+    else
+        local unitLabel = frame:FindFirstChild("Unit")
+        local rarityLabel = frame:FindFirstChild("Rarity")
+        local moneyLabel = frame:FindFirstChild("Money")
+        if unitLabel then unitLabel.Text = info.unit or "?" end
+        if rarityLabel then rarityLabel.Text = "Rarity: " .. (info.rarity or "?") end
+        if moneyLabel then moneyLabel.Text = tostring(info.income or "?") end
+    end
+end
+
+task.spawn(function()
+    while alive do
+        local skipPreview = State.busy or tick() < State.postTpCooldown
+        for pack, bg in pairs(previewLabels) do
+            if not pack or not pack.Parent then
+                pcall(function() bg:Destroy() end)
+                previewLabels[pack] = nil
+                previewFrames[pack] = nil
+            end
+        end
+        if Settings.previewPack and not skipPreview then
+            local minScore = getRarityScore(Settings.stealMin)
+            local root = getRootPart()
+            for _, e in ipairs(collectPacks()) do
+                if not hasAny(e.obj.Name, SKIP_NAMES) then
+                    local shouldShow = true
+                    if not Settings.previewAll and root then
+                        local p = getPos(e.obj)
+                        if p and (p - root.Position).Magnitude > 300 then shouldShow = false end
+                    end
+                    if shouldShow then
+                        local info = extractPackInfo(e.obj)
+                        if info.rarity or info.income then
+                            if Settings.previewAll or getRarityScore(info.rarity) <= minScore then
+                                updatePreviewLabel(e.obj, info)
+                            end
+                        end
+                    end
+                end
+            end
+        elseif skipPreview and next(previewLabels) then
+            clearPreviews()
+        end
+        task.wait(Settings.fpsBoost and 3.0 or 1.5)
+    end
+end)
+
+-- ============================================================
+-- UI
+-- ============================================================
+local gui
+do
+    local parent
+    local okH, hui = pcall(function() return gethui and gethui() end)
+    if okH and hui then parent = hui
+    else
+        local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+        if okC and cg then parent = cg
+        else parent = LocalPlayer:WaitForChild("PlayerGui") end
+    end
+
+    gui = mk("ScreenGui", { Name = "YantoHubUI", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, IgnoreGuiInset = true }, parent)
+    local toggle = mk("TextButton", { Name = "Toggle", Size = UDim2.new(0, 46, 0, 46), Position = UDim2.new(0.5, -23, 0, 60), BackgroundColor3 = Theme.Accent, Text = "YH", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 10 }, gui)
+    corner(toggle, 23); stroke(toggle, Color3.new(1, 1, 1), 0.6, 1); drag(toggle, toggle)
+
+    local win = mk("Frame", { Name = "Window", Size = UDim2.new(0, 310, 0, 500), Position = UDim2.new(0.5, -155, 0.5, -250), BackgroundColor3 = Theme.Bg, Visible = false, ZIndex = 5 }, gui)
+    corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
+    local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
+    corner(titleBar, 10); drag(titleBar, win)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.0", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
+    corner(closeBtn, 6)
+    track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
+    track(toggle.MouseButton1Click:Connect(function() win.Visible = not win.Visible end))
+
+    local body = mk("ScrollingFrame", { Name = "Body", Size = UDim2.new(1, -16, 1, -88), Position = UDim2.new(0, 8, 0, 48), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 1000), ZIndex = 6 }, win)
+
+    local y = 0
+    local function nextY(h) local cy = y; y = y + h + 6; return cy end
+    local function addToggle(label, key, onChange)
+        local cy = nextY(34)
+        local btn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 34), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Tile, ZIndex = 7 }, body)
+        corner(btn, 6)
+        mk("TextLabel", { Size = UDim2.new(1, -76, 1, 0), Position = UDim2.new(0, 10, 0, 0), BackgroundTransparency = 1, Text = label, TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 8 }, btn)
+        local stateLbl = mk("TextLabel", { Size = UDim2.new(0, 56, 0, 22), Position = UDim2.new(1, -64, 0.5, -11), BackgroundColor3 = Settings[key] and Theme.Ok or Theme.Bad, Text = Settings[key] and "ON" or "OFF", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 8 }, btn)
+        corner(stateLbl, 5)
+        track(btn.MouseButton1Click:Connect(function()
+            Settings[key] = not Settings[key]
+            stateLbl.Text = Settings[key] and "ON" or "OFF"
+            stateLbl.BackgroundColor3 = Settings[key] and Theme.Ok or Theme.Bad
+            if onChange then pcall(onChange) end
+        end))
+    end
+    local function addButton(label, color, onClick)
+        local cy = nextY(32)
+        local btn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 32), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = color or Theme.Accent2, Text = label, TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, body)
+        corner(btn, 6)
+        track(btn.MouseButton1Click:Connect(function() task.spawn(onClick) end))
+    end
+
+    -- rarity selector + mode
+    do
+        local cy = nextY(42)
+        local frame = mk("Frame", { Size = UDim2.new(1, 0, 0, 42), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Tile, ZIndex = 7 }, body)
+        corner(frame, 6)
+        mk("TextLabel", { Size = UDim2.new(0, 95, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1, Text = "Filter", TextColor3 = Theme.Muted, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 8 }, frame)
+        local left = mk("TextButton", { Size = UDim2.new(0, 28, 0, 26), Position = UDim2.new(0, 100, 0.5, -13), BackgroundColor3 = Theme.Input, Text = "<", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
+        corner(left, 5)
+        local valLbl = mk("TextLabel", { Size = UDim2.new(1, -206, 1, 0), Position = UDim2.new(0, 132, 0, 0), BackgroundTransparency = 1, Text = Settings.stealMin, TextColor3 = Theme.Accent, TextScaled = true, ZIndex = 8 }, frame)
+        local right = mk("TextButton", { Size = UDim2.new(0, 28, 0, 26), Position = UDim2.new(1, -32, 0.5, -13), BackgroundColor3 = Theme.Input, Text = ">", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
+        corner(right, 5)
+        local function updateRarity(dir)
+            local idx = getRarityScore(Settings.stealMin); if idx > #RARITY_ORDER then idx = 1 end
+            idx = idx + dir; if idx < 1 then idx = #RARITY_ORDER end; if idx > #RARITY_ORDER then idx = 1 end
+            Settings.stealMin = RARITY_ORDER[idx]; valLbl.Text = Settings.stealMin .. " [" .. string.upper(Settings.rarityMode) .. "]"
+        end
+        track(left.MouseButton1Click:Connect(function() updateRarity(-1) end))
+        track(right.MouseButton1Click:Connect(function() updateRarity(1) end))
+        local modeBtn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 26), Position = UDim2.new(0, 0, 0, 44), BackgroundColor3 = Theme.Input, Text = "Rarity Mode: " .. string.upper(Settings.rarityMode) .. " (klik ganti)", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 7 }, body)
+        corner(modeBtn, 5)
+        y = y + 26 + 6
+        track(modeBtn.MouseButton1Click:Connect(function()
+            local modes = {"exact","max","min"}
+            local cur = Settings.rarityMode or "exact"
+            local nextMode = modes[1]
+            for i, m in ipairs(modes) do if m == cur then nextMode = modes[(i % #modes) + 1]; break end end
+            Settings.rarityMode = nextMode
+            modeBtn.Text = "Rarity Mode: " .. string.upper(nextMode) .. " (klik ganti)"
+            valLbl.Text = Settings.stealMin .. " [" .. string.upper(nextMode) .. "]"
+        end))
+    end
+
+    addToggle("Auto Steal", "autoSteal", function() State.lastReason = Settings.autoSteal and "started" or "stopped" end)
+    addToggle("Noclip Approach (ke pack)", "noclipApproach")
+    addToggle("Noclip Escape (60 stud)", "noclipEscape")
+    addToggle("Preview Pack", "previewPack", function() if not Settings.previewPack then clearPreviews() end end)
+    addToggle("Preview All (berat)", "previewAll")
+    addToggle("Anti-AFK", "antiAfk")
+    addToggle("Unknown OK", "unknownOK")
+    addToggle("Auto TP Run->Entry->Place", "autoTeleport")
+    addToggle("Lock Speed", "lockSpeed", function() applySpeedForce() end)
+    addToggle("Speed x2", "speedX2", function() applySpeedForce() end)
+    addToggle("FPS Boost (hide others)", "fpsBoost", function() if Settings.fpsBoost then applyFPSBoostToOthers(true) else restoreFPSBoost() end end)
+    addToggle("Touched Log (debug)", "touchedLog")
+    addToggle("Drop-Pickup Trick (anti-AC)", "useDropPickup")
+    addToggle("Portal Route (TP ke portal)", "usePortalRoute")
+
+    addButton("STEAL SEKARANG", Theme.Accent, function()
+        if State.busy then return end
+        State.busy = true; State.mode = "STEAL"
+        local ok, a, b = pcall(performStealFull)
+        State.busy = false
+        State.lastReason = ok and tostring(b or a) or ("error:" .. tostring(a))
+    end)
+    addButton("ANALISIS DEBUG", Theme.Warn, function() env.YantoDebug() end)
+    addButton("SET HOME", Theme.Accent2, function()
+        local r = getRootPart()
+        if r then Settings.homePos = r.Position; State.lastReason = "home_set" end
+    end)
+    addButton("KE HOME (NATURAL)", Theme.Ok, function()
+        local h = getHomePos()
+        if h then enterBaseNatural(h); State.lastReason = "manual_home" end
+    end)
+
+    -- speed presets
+    do
+        local cy = nextY(36)
+        local frame = mk("Frame", { Size = UDim2.new(1, 0, 0, 36), Position = UDim2.new(0, 0, 0, cy), BackgroundTransparency = 1, ZIndex = 7 }, body)
+        local presets = { {"250",250}, {"500",500}, {"800",800}, {"1500",1500} }
+        for i, p in ipairs(presets) do
+            local b = mk("TextButton", { Size = UDim2.new(0.24, 0, 1, 0), Position = UDim2.new((i - 1) * 0.253, 0, 0, 0), BackgroundColor3 = Theme.Input, Text = "Spd " .. p[1], TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
+            corner(b, 5)
+            track(b.MouseButton1Click:Connect(function() Settings.walkSpeed = p[2]; Settings.maxScriptSpeed = math.max(800, p[2]); applySpeedForce() end))
+        end
+    end
+
+    -- debug box
+    do
+        local cy = nextY(150)
+        local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 145), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = false, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
+        corner(dbgBox, 6)
+        task.spawn(function()
+            while alive do
+                if dbgBox and dbgBox.Parent then
+                    local r = getRootPart()
+                    local posTxt = r and fmtVec(r.Position) or "-"
+                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n pos: %s\n speed: dyn=%d max=%d osc=%.1f\n rarity: %s [%s]\n finishDelay: %s last=%.1f\n touched: %s", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), posTxt, State.dynamicSpeedNow, Settings.maxScriptSpeed, State.oscillationUntil, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "exact"), tostring(Settings.finishDelay), State.lastFinishDelayApplied, tostring(State.lastTouchedSummary))
+                end
+                task.wait(0.4)
+            end
+        end)
+    end
+
+    body.CanvasSize = UDim2.new(0, 0, 0, y + 170)
+
+    local statusLbl = mk("TextLabel", { Name = "Status", Size = UDim2.new(1, -16, 0, 34), Position = UDim2.new(0, 8, 1, -38), BackgroundColor3 = Theme.Card, Text = "IDLE | -", TextColor3 = Theme.Muted, TextScaled = true, TextWrapped = true, ZIndex = 7 }, win)
+    corner(statusLbl, 6)
+    task.spawn(function()
+        while alive do
+            local mode = Settings.autoFarm and "FARM" or (Settings.autoSteal and "STEAL" or "IDLE")
+            State.mode = mode
+            local carry = isCarryingPack()
+            statusLbl.Text = string.format("%s | %s | C:%s | %s[%s]", mode, tostring(State.lastStep or "-"), carry and "Y" or "N", tostring(Settings.stealMin), string.upper(Settings.rarityMode or "exact"))
+            task.wait(0.3)
+        end
+    end)
+
+    env.__YantoSAAPCleanup = function()
+        if not alive then return end
+        alive = false
+        for i = #connections, 1, -1 do
+            local connection = connections[i]
+            if connection then
+                pcall(function() connection:Disconnect() end)
+            end
+            connections[i] = nil
+        end
+        pcall(clearPreviews)
+        pcall(restoreFPSBoost)
+        if gui then
+            pcall(function() gui:Destroy() end)
+            gui = nil
+        end
+        State.busy = false
+        State.standstill = false
+        State.noclipActive = false
+    end
+end
+
+print("[YantoHub] v4.0 loaded (Delta Compatible).")
