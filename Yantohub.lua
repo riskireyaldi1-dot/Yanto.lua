@@ -1,5 +1,9 @@
---[[ YantoHub FINAL — Remote Spy + SmartSpeedEngine (hardened v1.1)
-     Timpa SELURUH isi Yantohub.lua dengan file ini. Jangan diedit manual. ]]
+--[[ ============================================================
+     YantoHub FINAL v2 — Remote Spy + SmartSpeedEngine
+     Lengkap: bypass WalkSpeed=0, auto-analysis speed 3 tier,
+     boost anti-guard, deteksi home pintar (fix hd=-1)
+     Timpa SELURUH isi Yantohub.lua dengan file ini.
+     ============================================================ ]]
 print("[YantoHub] loading...")
 
 local Players = game:GetService("Players")
@@ -18,14 +22,14 @@ local function track(c)
 	return c
 end
 
--- ============ VALIDASI ANGKA AMAN (fix nil/NaN) ============
+-- Validasi angka aman (fix nil/NaN)
 local function numOr(v, def)
 	local n = tonumber(v)
 	if n and n == n then return n end
 	return def
 end
 
--- ============ SPY ============
+-- ==================== REMOTE SPY ====================
 local Spy = {
 	enabled = true,
 	packsOnly = false,
@@ -144,7 +148,7 @@ do
 	end
 end
 
--- ============ SMART SPEED ENGINE (hardened) ============
+-- ==================== SMART SPEED ENGINE ====================
 local SSE = {}
 SSE.cfg = {
 	enabled = true,
@@ -184,36 +188,53 @@ local function getHumHRP()
 	return nil, nil
 end
 
+-- Deteksi home PINTAR (fix hd=-1): cek semua atribut plot yang isinya userId/nama kita
 local function findHomePos()
 	if SSE.state.homePos then return SSE.state.homePos end
 	local ok, plots = pcall(function() return workspace:FindFirstChild("Plots") end)
-	if ok and plots then
-		for _, p in ipairs(plots:GetChildren()) do
-			local okO, owner = pcall(function()
-				return p:GetAttribute("Owner") or p:GetAttribute("OwnerId") or p:GetAttribute("Player")
-			end)
-			local mine = false
-			if okO and owner then
-				if typeof(owner) == "Instance" then
-					mine = (owner == LocalPlayer)
-				elseif type(owner) == "string" then
-					mine = (owner == LocalPlayer.Name or owner == tostring(LocalPlayer.UserId))
-				else
-					mine = (owner == LocalPlayer.UserId)
+	if not ok or not plots then return nil end
+	local uidStr = tostring(LocalPlayer.UserId)
+	for _, p in ipairs(plots:GetChildren()) do
+		local mine = false
+		local okA, attrs = pcall(function() return p:GetAttributes() end)
+		if okA and attrs then
+			for _, v in pairs(attrs) do
+				local vs = tostring(v)
+				if vs == uidStr or vs == LocalPlayer.Name
+					or (typeof(v) == "Instance" and v == LocalPlayer) then
+					mine = true
+					break
 				end
 			end
-			if mine then
-				local prim = p.PrimaryPart or p:FindFirstChild("HumanoidRootPart") or p:FindFirstChildWhichIsA("BasePart")
-				if prim then
-					SSE.state.homePos = prim.Position
-					return prim.Position
+		end
+		if not mine then
+			pcall(function()
+				for _, d in ipairs(p:GetDescendants()) do
+					local okH, hattrs = pcall(function() return d:GetAttributes() end)
+					if okH and hattrs then
+						for _, v in pairs(hattrs) do
+							if tostring(v) == uidStr or tostring(v) == LocalPlayer.Name then
+								mine = true
+								break
+							end
+						end
+					end
+					if mine then break end
 				end
+			end)
+		end
+		if mine then
+			local prim = p.PrimaryPart or p:FindFirstChild("HumanoidRootPart") or p:FindFirstChildWhichIsA("BasePart")
+			if prim then
+				SSE.state.homePos = prim.Position
+				return prim.Position
 			end
 		end
 	end
 	return nil
 end
 
+-- Deteksi guard: kecepatan diukur dari delta posisi (fix Guard spd=0)
 local guardSamples = {}
 local lastGuardScan, cachedGuards = 0, {}
 
@@ -272,7 +293,7 @@ local function findNearestGuard(myPos)
 	return bestDist, bestSpd, chasing
 end
 
--- HARDENED v1.1: semua nilai divalidasi, tidak bisa error lagi
+-- Analisis speed otomatis 3 tier (hardened — tidak bisa error)
 local function planSpeed()
 	if not alive or not SSE.cfg.enabled then return end
 	local hum, hrp = getHumHRP()
@@ -312,6 +333,7 @@ local function planSpeed()
 	local target, plan
 	local danger = (gd < SSE.cfg.guardEscapeRadius) or (chase and gd < SSE.cfg.guardWarnRadius)
 	if danger then
+		-- TIER 3: BOOST — guard dekat, speed naik otomatis agar tidak tertangkap
 		local need = math.max(gs * SSE.cfg.boostMargin, SSE.state.targetWS + 40)
 		target = math.clamp(need, SSE.cfg.cruiseMin, SSE.cfg.burstCap)
 		plan = "BOOST"
@@ -323,9 +345,11 @@ local function planSpeed()
 	else
 		SSE.state.boosting = false
 		if gd < SSE.cfg.guardWarnRadius then
+			-- TIER 2: WARN — guard agak dekat
 			target = math.clamp(SSE.state.targetWS + 25, SSE.cfg.cruiseMin, SSE.cfg.cruiseMax)
 			plan = "WARN"
 		else
+			-- TIER 1: CRUISE — adaptif jarak home (cepat saat jauh, halus saat dekat)
 			local hdSafe = (hd == math.huge) and SSE.cfg.distForMaxSpeed or hd
 			local df = math.clamp(hdSafe / SSE.cfg.distForMaxSpeed, SSE.cfg.cruiseMin / SSE.cfg.cruiseMax, 1)
 			target = math.clamp(SSE.cfg.cruiseMax * df, SSE.cfg.cruiseMin, SSE.cfg.cruiseMax)
@@ -342,6 +366,7 @@ local function planSpeed()
 		plan, target, gdOut, math.floor(gs + 0.5), hdOut, tostring(chase))
 end
 
+-- Bypass WalkSpeed=0 (fix utama)
 track(RunService.Heartbeat:Connect(function()
 	if not alive or not SSE.cfg.enabled then return end
 	local hum = getHumHRP()
@@ -356,16 +381,18 @@ track(RunService.Heartbeat:Connect(function()
 	end
 end))
 
+-- Loop analisis jarak terus-menerus
 task.spawn(function()
 	while alive and task.wait(SSE.cfg.planRate) do
 		local ok, err = pcall(planSpeed)
 		if not ok then
 			SSE.state.plan = "ERR:" .. tostring(err):sub(1, 40)
-			task.wait(2) -- jangan spam error tiap 0.2s
+			task.wait(2)
 		end
 	end
 end)
 
+-- Anti bolak-balik (bisa dipakai script farm)
 function SSE.routeScore(packPos, rarityScore)
 	rarityScore = rarityScore or 100
 	local hum, hrp = getHumHRP()
@@ -394,7 +421,7 @@ _G.SmartSpeed = {
 	shouldPrePlan = SSE.shouldPrePlan,
 }
 
--- ============ ANALISIS ============
+-- ==================== ANALISIS (Spy + Speed) ====================
 local function buildAnalysis()
 	local speedSection = {
 		"-- SmartSpeedEngine --",
@@ -403,14 +430,13 @@ local function buildAnalysis()
 			tostring(SSE.state.appliedWS), SSE.state.bypassHits, tostring(SSE.cfg.enabled)),
 	}
 	if #Spy.logs == 0 then
-		local empty = {
+		return table.concat({
 			"== ANALISIS REMOTE SPY ==",
 			"Status: " .. Spy.status,
 			"Log: 0 data",
 			"Saran: Pastikan 'Spy: ON', lalu lakukan aksi di game.",
 			"", speedSection[1], speedSection[2], speedSection[3],
-		}
-		return table.concat(empty, "\n")
+		}, "\n")
 	end
 	local freq = {}
 	local argPatterns = {}
@@ -443,7 +469,7 @@ local function buildAnalysis()
 	return table.concat(out, "\n")
 end
 
--- ============ UI ============
+-- ==================== UI ====================
 local parentGui
 do
 	local okH, hg = pcall(function() return gethui and gethui() end)
