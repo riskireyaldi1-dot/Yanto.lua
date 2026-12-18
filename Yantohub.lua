@@ -591,4 +591,87 @@ env.__SimpleRemoteSpyCleanup = function()
 	guardSamples = {}
 	cachedGuards = {}
 end
+-- Analisis speed otomatis 3 tier
+local function planSpeed()
+-- Validasi angka: nil/NaN/string -> fallback aman
+local function numOr(v, def)
+	local n = tonumber(v)
+	if n and n == n then return n end   -- n ~= n menyingkirkan NaN
+	return def
+end
+
+-- Analisis speed otomatis 3 tier (HARDENED v1.1 — fix ERR floor(nil) & target desimal)
+local function planSpeed()
+	if not alive or not SSE.cfg.enabled then return end
+	local hum, hrp = getHumHRP()
+	if not hum then
+		SSE.state.plan = "NOCHAR"
+		return
+	end
+
+	-- 1) Data guard — SEMUA nilai divalidasi, provider dibungkus pcall
+	local gd, gs, chase = math.huge, 0, false
+	if SSE.guardProvider then
+		local okP, a, b, c = pcall(SSE.guardProvider)
+		if okP and tonumber(a) then
+			gd = numOr(a, math.huge)
+			gs = numOr(b, 0)          -- fix: gs nil -> 0 (penyebab ERR "inv")
+			chase = (c == true)
+		else
+			-- Provider rusak/mengembalikan nil -> matikan otomatis, pakai scanner internal
+			SSE.guardProvider = nil
+		end
+	end
+	if gd == math.huge then
+		local ig, is, ic = findNearestGuard(hrp.Position)
+		gd = numOr(ig, math.huge)
+		gs = numOr(is, 0)
+		chase = ic == true
+	end
+
+	-- 2) Jarak home
+	local home = findHomePos()
+	local hd = home and numOr((hrp.Position - home).Magnitude, math.huge) or math.huge
+	SSE.state.guardDist, SSE.state.guardSpeed, SSE.state.guardChase = gd, gs, chase
+	SSE.state.homeDist = hd
+
+	local now = os.clock()
+	local target, plan
+	local danger = (gd < SSE.cfg.guardEscapeRadius) or (chase and gd < SSE.cfg.guardWarnRadius)
+	if danger then
+		-- TIER 3: BOOST — guard dekat, speed dinaikkan agar tidak tertangkap
+		local need = math.max(gs * SSE.cfg.boostMargin, SSE.state.targetWS + 40)
+		target = math.clamp(need, SSE.cfg.cruiseMin, SSE.cfg.burstCap)
+		plan = "BOOST"
+		SSE.state.boosting = true
+		SSE.state.boostUntil = now + SSE.cfg.boostHoldTime
+	elseif SSE.state.boosting and now < SSE.state.boostUntil then
+		target = SSE.state.targetWS
+		plan = "HOLD"
+	else
+		SSE.state.boosting = false
+		if gd < SSE.cfg.guardWarnRadius then
+			-- TIER 2: WARN
+			target = math.clamp(SSE.state.targetWS + 25, SSE.cfg.cruiseMin, SSE.cfg.cruiseMax)
+			plan = "WARN"
+		else
+			-- TIER 1: CRUISE adaptif jarak
+			local df = math.clamp(hd / SSE.cfg.distForMaxSpeed, SSE.cfg.cruiseMin / SSE.cfg.cruiseMax, 1)
+			target = math.clamp(SSE.cfg.cruiseMax * df, SSE.cfg.cruiseMin, SSE.cfg.cruiseMax)
+			plan = "CRUISE"
+		end
+	end
+
+	-- Bulatkan KE INTEGER di sini (fix bug laten %d desimal saat BOOST)
+	target = math.floor(numOr(target, SSE.cfg.cruiseMin) + 0.5)
+
+	SSE.state.targetWS = target
+	SSE.state.plan = plan
+	-- Format detail pakai nilai integer yang sudah pasti aman
+	local gdOut = (gd == math.huge) and -1 or math.floor(gd + 0.5)
+	local hdOut = (hd == math.huge) and -1 or math.floor(hd + 0.5)
+	SSE.state.detail = string.format("%s spd=%d gd=%d gs=%d hd=%d chase=%s",
+		plan, target, gdOut, math.floor(gs + 0.5), hdOut, tostring(chase))
+end
+
 print("[YantoHub] Siap. Spy:", Spy.status, "| SpeedEngine:", SSE.cfg.enabled and "ACTIVE" or "OFF")
