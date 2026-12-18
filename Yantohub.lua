@@ -1,11 +1,12 @@
---[[ YantoHub v4.2 - Simple Farm (Remote Mode)
-- NEW: Auto-scan RemoteEvent/RemoteFunction (steal/place/open/sell)
-- NEW: Simple Farm mode -> fire remote langsung (skip movement)
-- NEW: 8 pola argumen (pack, pack.Name, ID, player, dll)
-- NEW: Auto-fallback ke movement kalau remote gagal
-- NEW: Auto Open optional setelah place
-- NEW: Debug remotes list
-- Semua v4.1 tetap ada (CFrame stepper, drop-pickup, finish delay)
+--[[ YantoHub v4.3 - Delta Compatible
+- FIX: isPackGoneOrCarried cek left_spawned (remote steal detect cepat)
+- FIX: tryRemoteSteal lebih cepat, stop early saat pack pindah, prioritas lastGood
+- FIX: tryRemotePlace deteksi pack masuk plot / carry cleared
+- FIX: enterBaseNatural & fallback base pakai noclip=true (anti barrier)
+- NEW: tombol COPY DEBUG (setclipboard/toclipboard) + print console
+- NEW: TextBox debug TextEditable=true
+- NEW: debug list semua remote (steal/place/open/sell)
+- Semua v4.2 tetap: Simple Farm remote, auto fallback movement, drop-pickup, finish delay
 ]]
 
 local Players = game:GetService("Players")
@@ -22,7 +23,7 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v4.2 (Simple Farm Remote Mode)...")
+print("[YantoHub] Loading v4.3 (Simple Farm Remote Mode)...")
 
 -- ============================================================
 -- SETTINGS & STATE
@@ -48,10 +49,11 @@ local Settings = {
     dropPickupTimeout = 8.0,
     moveStepStuds = 60,
     moveInterval = 0.05,
-    -- NEW v4.2
     useRemoteFarm = true,
     autoOpen = false,
-    remoteFireCooldown = 0.3,
+    remoteFireCooldown = 0.25,
+    remoteStealMaxTime = 9.0,
+    remotePlaceMaxTime = 8.0,
 }
 
 local State = {
@@ -90,7 +92,6 @@ local PICKUP_WORDS = {"pickup","pick up","ambil","grab","collect","raise","angka
 local PORTAL_WORDS = {"portal","teleport","gate","finish","exit","return","lobby","base","home"}
 local FINISH_PAD_WORDS = {"finish","place","deliver","submit","sell","hatch","store","simpan","taruh","complete","selesai","zone","pad"}
 
--- v4.2: Remote name patterns
 local STEAL_REMOTE_HINTS = {"steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
 local PLACE_REMOTE_HINTS = {"place","drop","deliver","store","taruh","simpan","submit","finish","complete","putpack","placepack","deliverpack"}
 local OPEN_REMOTE_HINTS = {"open","hatch","unbox","buka","reveal","openpack"}
@@ -630,11 +631,12 @@ local function isCarryingPack()
     return false
 end
 
--- v4.2: cek pack pindah/done (dipakai remote verify)
+-- FIX v4.3: deteksi pack keluar dari SpawnedPacks / masuk plot / gone
 local function isPackGoneOrCarried(pack)
     if isCarryingPack() then return true, "carrying" end
     if not pack or not pack.Parent then return true, "gone" end
     if isOwn(pack) or isPackInPlaced(pack) then return true, "in_plot" end
+    if not isPackStillInSpawned(pack) then return true, "left_spawned" end
     return false, "still_in_spawn"
 end
 
@@ -819,7 +821,7 @@ local function pickBest(list)
 end
 
 -- ============================================================
--- v4.2: SIMPLE FARM - REMOTE SCANNER & FIRER
+-- SIMPLE FARM REMOTE SCANNER & FIRER
 -- ============================================================
 local remoteCache = {
     steal = {}, place = {}, open = {}, sell = {},
@@ -877,7 +879,7 @@ local function getPackIdFromAttrs(pack)
     if not pack then return nil end
     for k, v in pairs(pack:GetAttributes()) do
         local l = string.lower(k)
-        if (string.find(l, "id", 1, true) or string.find(l, "index", 1, true))
+        if (string.find(l, "id", 1, true) or string.find(l, "index", 1, true) or string.find(l, "uid", 1, true))
            and (type(v) == "number" or type(v) == "string") then
             return v
         end
@@ -904,11 +906,11 @@ local function buildArgPatterns(pack)
     end
     add({pack})
     add({pack.Name})
-    add({pack:GetFullName()})
     add({pid})
     add({pack, pid})
-    add({LocalPlayer})
+    add({pack:GetFullName()})
     add({pack, LocalPlayer})
+    add({LocalPlayer})
     add({})
     return patterns
 end
@@ -924,111 +926,113 @@ local function fireRemote(remote, args)
     return ok, err
 end
 
-local function canFireRemoteNow()
-    local cd = Settings.remoteFireCooldown or 0.3
-    if tick() - State.lastRemoteFireAt < cd then return false end
+local function waitRemoteCooldown()
+    local cd = Settings.remoteFireCooldown or 0.25
+    local t0 = tick()
+    while alive and (tick() - State.lastRemoteFireAt) < cd do
+        if tick() - t0 > 1.0 then break end
+        task.wait(0.02)
+    end
     State.lastRemoteFireAt = tick()
-    return true
 end
 
+-- FIX v4.3: cepat, stop early, deteksi left_spawned / in_plot / gone
 local function tryRemoteSteal(pack)
     local remotes = scanRemotes()
     if not remotes.steal or #remotes.steal == 0 then
         return false, "no_steal_remote"
     end
-    if not canFireRemoteNow() then
-        task.wait(0.05)
-    end
     local patterns = buildArgPatterns(pack)
-    local order = {}
-    -- kalau pernah sukses, prioritaskan remote & arg index yg sama
-    if remoteCache.lastGoodSteal then
-        table.insert(order, { remote = remoteCache.lastGoodSteal, argIdx = remoteCache.lastGoodStealArgIndex or 1 })
+    local maxTime = Settings.remoteStealMaxTime or 9.0
+    local startT = tick()
+    local tried = 0
+
+    local remoteOrder = {}
+    if remoteCache.lastGoodSteal and remoteCache.lastGoodSteal.Parent then
+        table.insert(remoteOrder, remoteCache.lastGoodSteal)
     end
     for _, r in ipairs(remotes.steal) do
-        if not remoteCache.lastGoodSteal or r ~= remoteCache.lastGoodSteal then
-            table.insert(order, { remote = r, argIdx = nil })
-        end
+        if r ~= remoteCache.lastGoodSteal then table.insert(remoteOrder, r) end
     end
 
-    for _, item in ipairs(order) do
-        local remote = item.remote
+    for rIdx, remote in ipairs(remoteOrder) do
+        if not alive or tick() - startT > maxTime then break end
         if remote and remote.Parent then
-            if item.argIdx and patterns[item.argIdx] then
-                fireRemote(remote, patterns[item.argIdx])
+            for idx, args in ipairs(patterns) do
+                if not alive or tick() - startT > maxTime then break end
+                if rIdx == 1 and remote == remoteCache.lastGoodSteal and remoteCache.lastGoodStealArgIndex then
+                    if idx ~= remoteCache.lastGoodStealArgIndex then
+                        -- skip dulu, akan dicoba setelah saved index? biar simpel: coba saved dulu di awal
+                    end
+                end
+                waitRemoteCooldown()
+                fireRemote(remote, args)
+                tried = tried + 1
                 local verifyStart = tick()
-                while tick() - verifyStart < 0.5 do
-                    if isPackGoneOrCarried(pack) then
-                        return true, remote:GetFullName() .. "#" .. item.argIdx
+                while alive and tick() - verifyStart < 0.35 do
+                    local done, why = isPackGoneOrCarried(pack)
+                    if done then
+                        remoteCache.lastGoodSteal = remote
+                        remoteCache.lastGoodStealArgIndex = idx
+                        return true, remote.Name .. "#" .. idx .. "(" .. tostring(why) .. ")"
                     end
                     task.wait(0.05)
-                end
-            else
-                for idx, args in ipairs(patterns) do
-                    fireRemote(remote, args)
-                    local verifyStart = tick()
-                    while tick() - verifyStart < 0.4 do
-                        if isPackGoneOrCarried(pack) then
-                            remoteCache.lastGoodSteal = remote
-                            remoteCache.lastGoodStealArgIndex = idx
-                            return true, remote:GetFullName() .. "#" .. idx
-                        end
-                        task.wait(0.05)
-                    end
                 end
             end
         end
     end
-    return false, "remote_steal_no_effect"
+    return false, "remote_steal_no_effect tried=" .. tried
 end
 
+local function verifyRemotePlaceDone(pack, wasCarrying)
+    if wasCarrying and not isCarryingPack() then return true, "carry_cleared" end
+    if not pack or not pack.Parent then return true, "pack_gone" end
+    if isOwn(pack) or isPackInPlaced(pack) then return true, "in_plot" end
+    return false, "still_carry"
+end
+
+-- FIX v4.3: deteksi place sukses via own/placed/carry cleared
 local function tryRemotePlace(pack)
     local remotes = scanRemotes()
     if not remotes.place or #remotes.place == 0 then
         return false, "no_place_remote"
     end
-    if not canFireRemoteNow() then task.wait(0.05) end
     local wasCarrying = isCarryingPack()
     local patterns = pack and buildArgPatterns(pack) or { {}, {LocalPlayer} }
-    local order = {}
-    if remoteCache.lastGoodPlace then
-        table.insert(order, { remote = remoteCache.lastGoodPlace, argIdx = remoteCache.lastGoodPlaceArgIndex or 1 })
+    local maxTime = Settings.remotePlaceMaxTime or 8.0
+    local startT = tick()
+    local tried = 0
+
+    local remoteOrder = {}
+    if remoteCache.lastGoodPlace and remoteCache.lastGoodPlace.Parent then
+        table.insert(remoteOrder, remoteCache.lastGoodPlace)
     end
     for _, r in ipairs(remotes.place) do
-        if not remoteCache.lastGoodPlace or r ~= remoteCache.lastGoodPlace then
-            table.insert(order, { remote = r, argIdx = nil })
-        end
+        if r ~= remoteCache.lastGoodPlace then table.insert(remoteOrder, r) end
     end
 
-    for _, item in ipairs(order) do
-        local remote = item.remote
+    for rIdx, remote in ipairs(remoteOrder) do
+        if not alive or tick() - startT > maxTime then break end
         if remote and remote.Parent then
-            if item.argIdx and patterns[item.argIdx] then
-                fireRemote(remote, patterns[item.argIdx])
+            for idx, args in ipairs(patterns) do
+                if not alive or tick() - startT > maxTime then break end
+                waitRemoteCooldown()
+                fireRemote(remote, args)
+                tried = tried + 1
                 local verifyStart = tick()
-                while tick() - verifyStart < 1.0 do
-                    if wasCarrying and not isCarryingPack() then
-                        return true, remote:GetFullName() .. "#" .. item.argIdx
+                while alive and tick() - verifyStart < 0.45 do
+                    local done, why = verifyRemotePlaceDone(pack, wasCarrying)
+                    if done then
+                        remoteCache.lastGoodPlace = remote
+                        remoteCache.lastGoodPlaceArgIndex = idx
+                        return true, remote.Name .. "#" .. idx .. "(" .. tostring(why) .. ")"
                     end
-                    task.wait(0.1)
-                end
-            else
-                for idx, args in ipairs(patterns) do
-                    fireRemote(remote, args)
-                    local verifyStart = tick()
-                    while tick() - verifyStart < 0.8 do
-                        if wasCarrying and not isCarryingPack() then
-                            remoteCache.lastGoodPlace = remote
-                            remoteCache.lastGoodPlaceArgIndex = idx
-                            return true, remote:GetFullName() .. "#" .. idx
-                        end
-                        task.wait(0.1)
-                    end
+                    task.wait(0.05)
                 end
             end
         end
     end
-    return false, "remote_place_no_effect"
+    return false, "remote_place_no_effect tried=" .. tried
 end
 
 local function tryRemoteOpen()
@@ -1036,6 +1040,7 @@ local function tryRemoteOpen()
     if not remotes.open or #remotes.open == 0 then return false, "no_open_remote" end
     local okAny = false
     for _, remote in ipairs(remotes.open) do
+        waitRemoteCooldown()
         local ok = fireRemote(remote, {})
         if ok then okAny = true end
     end
@@ -1151,7 +1156,7 @@ local function progressiveTeleport(targetPos, opts)
 end
 
 -- ============================================================
--- ENTER BASE NATURAL
+-- ENTER BASE NATURAL (FIX v4.3 noclip=true untuk TP)
 -- ============================================================
 local function enterBaseNatural(homePos)
     local root = getRootPart(); local hum = getHumanoid()
@@ -1164,11 +1169,13 @@ local function enterBaseNatural(homePos)
     if Settings.autoTeleport and distHome > Settings.entryTpDist + 20 then
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
         step("TP_OUTSIDE_BASE", fmtVec(tpTarget))
+        -- FIX: noclip = true agar tidak mental di barrier
         local okP, rP = cframeMoveTo(tpTarget + Vector3.new(0, 3, 0), {
             stepDist = Settings.moveStepStuds or 60,
             interval = Settings.moveInterval or 0.05,
             maxTime = math.clamp(distHome / 1200 + 3, 4, 30),
-            stopDist = 10, noclip = false,
+            stopDist = 10,
+            noclip = true,
         })
         step("TP_BASE_RESULT", tostring(rP))
         if not okP then
@@ -1307,7 +1314,7 @@ local function tryDropPickup(pack)
         if not isCarryingPack() then break end
         task.wait(0.1)
     end
-    if isCarryingPack() then step("DROP_STILL_CARRYING", "prompt fire tapi masih nempel"); return false, "still_carrying_after_drop" end
+    if isCarryingPack() then step("DROP_STILL_CARRYING", "masih nempel"); return false, "still_carrying_after_drop" end
     local packPos = getPos(pack)
     if not packPos then step("DROP_PACK_GONE", "hilang"); return false, "pack_gone_after_drop" end
     step("DROP_SUCCESS", fmtVec(packPos))
@@ -1362,7 +1369,6 @@ end
 -- PLACE CURRENT CARRY
 -- ============================================================
 local function placeCurrentCarry(pack)
-    -- v4.2: coba remote place dulu
     if Settings.useRemoteFarm then
         local remotes = scanRemotes()
         if remotes.place and #remotes.place > 0 then
@@ -1388,7 +1394,8 @@ local function placeCurrentCarry(pack)
     local okB, rB = enterBaseNatural(homePos)
     step("ENTER_BASE", tostring(rB))
     if not okB then
-        local okP, rP = cframeMoveTo(homePos, { stepDist = 50, maxTime = 12, stopDist = 8, noclip = false })
+        -- FIX: noclip true di fallback base
+        local okP, rP = cframeMoveTo(homePos, { stepDist = 50, maxTime = 14, stopDist = 8, noclip = true })
         step("BASE_TP_FALLBACK", tostring(rP))
         if not okP then return false, "base_fail:" .. tostring(rB) .. "_tp:" .. tostring(rP) end
     end
@@ -1404,7 +1411,7 @@ local function placeCurrentCarry(pack)
             if root and (root.Position - ppos).Magnitude > (maxD - 1.5) then
                 local dir = (ppos - root.Position)
                 local target = ppos - dir.Unit * math.max(2, maxD - 2)
-                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { stepDist = 20, maxTime = 3, stopDist = 1, noclip = false })
+                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { stepDist = 20, maxTime = 3, stopDist = 1, noclip = true })
             end
         end
         local fired, method = triggerPrompt(placePrompt, getRootPart())
@@ -1427,7 +1434,7 @@ local function placeCurrentCarry(pack)
         if pad then
             step("FINISH_PAD_FOUND", pad.Name .. " dist=" .. math.floor(padDist or 0))
             State.standstill = false
-            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { stepDist = 30, maxTime = 6, stopDist = 3, noclip = false })
+            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { stepDist = 30, maxTime = 6, stopDist = 3, noclip = true })
             State.standstill = true
             task.wait(Settings.placeFinishTimeout or 5.0)
             State.standstill = false
@@ -1443,7 +1450,6 @@ local function placeCurrentCarry(pack)
     if not okD then return false, "pack_not_delivered:" .. tostring(rD) end
     step("COMPLETE_PLACE", "deliver=" .. tostring(rD))
 
-    -- v4.2: auto open setelah place
     if Settings.autoOpen then
         task.wait(0.5)
         local okO, rO = tryRemoteOpen()
@@ -1477,7 +1483,6 @@ local function computeStandTarget(ppos, bottom, maxDist)
 end
 
 local function performStealFull()
-    -- sudah bawa pack? langsung place
     if isCarryingPack() then
         step("ALREADY_CARRY", "langsung place")
         local pack = nil
@@ -1491,7 +1496,6 @@ local function performStealFull()
         return placeCurrentCarry(pack)
     end
 
-    -- scan packs
     local list, stats = scanPacks(); State.lastStats = stats
     local cand, pickReason = pickBest(list)
     if not cand then
@@ -1509,7 +1513,7 @@ local function performStealFull()
 
     local pack, prompt = cand.obj, cand.prompt
 
-    -- ===== v4.2: SIMPLE FARM - REMOTE STEAL FIRST =====
+    -- SIMPLE FARM REMOTE STEAL
     if Settings.useRemoteFarm then
         local remotes = scanRemotes()
         if remotes.steal and #remotes.steal > 0 then
@@ -1519,8 +1523,20 @@ local function performStealFull()
             if okRS then
                 State.lastCarryMethod = "remote:" .. tostring(rRS)
                 step("CARRY_VERIFY", "true|remote")
-                task.wait(0.3)
-                -- coba remote place langsung
+                task.wait(0.25)
+
+                -- Kalau remote steal langsung masuk plot / gone
+                if pack and (isOwn(pack) or isPackInPlaced(pack)) then
+                    waitFinishDelay(pack)
+                    local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
+                    step("DELIVER_RESULT", tostring(rD))
+                    if okD then
+                        State.activeTargetPath = nil
+                        step("COMPLETE", "remote_direct_plot")
+                        return true, "remote_steal_direct_" .. tostring(rD)
+                    end
+                end
+
                 local remotes2 = scanRemotes()
                 if remotes2.place and #remotes2.place > 0 then
                     step("REMOTE_PLACE_TRY", "1-shot")
@@ -1542,7 +1558,6 @@ local function performStealFull()
                         end
                     end
                 end
-                -- remote steal ok tapi place gagal -> pakai movement place
                 step("REMOTE_PLACE_FALLBACK", "ke movement")
                 local okPlace, rPlace = placeCurrentCarry(pack)
                 State.activeTargetPath = nil
@@ -1555,7 +1570,7 @@ local function performStealFull()
         end
     end
 
-    -- ===== FALLBACK: MOVEMENT STEAL (v4.1) =====
+    -- FALLBACK MOVEMENT STEAL
     local origPos = getPos(pack); local bottom = getPackBottomPos(pack)
     local ppos = prompt and getPromptWorldPos(prompt) or origPos
     if not ppos or not bottom then step("NO_POS", "pack or prompt position nil"); return false, "no_pos" end
@@ -1571,7 +1586,7 @@ local function performStealFull()
         step("TP_APPROACH", fmtVec(tpPoint))
         local okP, rP = cframeMoveTo(tpPoint + Vector3.new(0, 3, 0), {
             stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
-            maxTime = math.clamp(distToPack / 1200 + 3, 4, 30), stopDist = 10, noclip = false,
+            maxTime = math.clamp(distToPack / 1200 + 3, 4, 30), stopDist = 10, noclip = true,
         })
         step("TP_APPROACH_RESULT", tostring(rP))
         if not okP then
@@ -1611,7 +1626,7 @@ local function performStealFull()
         local dirToP = (ppos - root.Position)
         local targetPos = ppos - dirToP.Unit * math.max(2, maxDist - 2)
         targetPos = Vector3.new(targetPos.X, standTarget.Y, targetPos.Z)
-        cframeMoveTo(targetPos, { stepDist = 10, maxTime = 2, stopDist = 1, noclip = false })
+        cframeMoveTo(targetPos, { stepDist = 10, maxTime = 2, stopDist = 1, noclip = true })
     end
 
     State.standstill = true
@@ -1752,7 +1767,7 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v4.2 ==")
+    add("== YantoHub Debug v4.3 ==")
     add(string.format("PlaceId %s | mode %s | busy %s | rarity=%s mode=%s unknownOK=%s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.rarityMode), tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
@@ -1763,18 +1778,18 @@ function env.YantoDebug()
     add("Pos: " .. (root and fmtVec(root.Position) or "nil"))
     add(string.format("STEP: %s | detail: %s", tostring(State.lastStep), tostring(State.lastStepDetail)))
     add("lastReason: " .. tostring(State.lastReason))
+    add("TouchedSummary: " .. tostring(State.lastTouchedSummary))
 
-    -- v4.2: Remote info
     local rem = scanRemotes(true)
     add(string.format("-- REMOTES (Simple Farm: %s) --", tostring(Settings.useRemoteFarm)))
     add(string.format("steal=%d place=%d open=%d sell=%d", #rem.steal, #rem.place, #rem.open, #rem.sell))
-    for i, r in ipairs(rem.steal) do if i > 3 then break end add("  steal[" .. i .. "]: " .. r:GetFullName()) end
-    for i, r in ipairs(rem.place) do if i > 3 then break end add("  place[" .. i .. "]: " .. r:GetFullName()) end
-    for i, r in ipairs(rem.open) do if i > 3 then break end add("  open[" .. i .. "]: " .. r:GetFullName()) end
+    for i, r in ipairs(rem.steal) do if i > 12 then break end add("  steal[" .. i .. "]: " .. r:GetFullName()) end
+    for i, r in ipairs(rem.place) do if i > 12 then break end add("  place[" .. i .. "]: " .. r:GetFullName()) end
+    for i, r in ipairs(rem.open) do if i > 8 then break end add("  open[" .. i .. "]: " .. r:GetFullName()) end
     add("lastGoodSteal: " .. tostring(remoteCache.lastGoodSteal and remoteCache.lastGoodSteal:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodStealArgIndex or "-"))
     add("lastGoodPlace: " .. tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodPlaceArgIndex or "-"))
 
-    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute)))
+    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s finishDelay=%s", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), tostring(Settings.finishDelay)))
     local list = scanPacks()
     add("-- Kandidat (maks 8) --")
     for i = 1, math.min(8, #list) do
@@ -1915,7 +1930,7 @@ do
     corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
     local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
     corner(titleBar, 10); drag(titleBar, win)
-    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.2", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.3", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
     track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
@@ -1978,7 +1993,6 @@ do
         end))
     end
 
-    -- v4.2 NEW: Simple Farm + Auto Open toggle di atas
     addToggle("Simple Farm (Remote) [BARU]", "useRemoteFarm")
     addToggle("Auto Open setelah place", "autoOpen")
     addToggle("Auto Steal", "autoSteal", function() State.lastReason = Settings.autoSteal and "started" or "stopped" end)
@@ -2004,6 +2018,14 @@ do
         State.lastReason = ok and tostring(b or a) or ("error:" .. tostring(a))
     end)
     addButton("ANALISIS DEBUG", Theme.Warn, function() env.YantoDebug() end)
+    -- NEW v4.3: COPY DEBUG
+    addButton("COPY DEBUG (Clipboard)", Theme.Ok, function()
+        local txt = env.YantoDebug()
+        local ok = false
+        if type(setclipboard) == "function" then ok = pcall(setclipboard, txt) end
+        if not ok and type(toclipboard) == "function" then ok = pcall(toclipboard, txt) end
+        State.lastReason = ok and "debug_copied" or "copy_failed"
+    end)
     addButton("SET HOME", Theme.Accent2, function()
         local r = getRootPart()
         if r then Settings.homePos = r.Position; State.lastReason = "home_set" end
@@ -2025,8 +2047,8 @@ do
     end
 
     do
-        local cy = nextY(150)
-        local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 145), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = false, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
+        local cy = nextY(160)
+        local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 155), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = true, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
         corner(dbgBox, 6)
         task.spawn(function()
             while alive do
@@ -2040,7 +2062,7 @@ do
         end)
     end
 
-    body.CanvasSize = UDim2.new(0, 0, 0, y + 170)
+    body.CanvasSize = UDim2.new(0, 0, 0, y + 190)
 
     local statusLbl = mk("TextLabel", { Name = "Status", Size = UDim2.new(1, -16, 0, 34), Position = UDim2.new(0, 8, 1, -38), BackgroundColor3 = Theme.Card, Text = "IDLE | -", TextColor3 = Theme.Muted, TextScaled = true, TextWrapped = true, ZIndex = 7 }, win)
     corner(statusLbl, 6)
@@ -2071,4 +2093,4 @@ do
     end
 end
 
-print("[YantoHub] v4.2 loaded (Simple Farm Remote Mode).")
+print("[YantoHub] v4.3 loaded (Simple Farm Remote Mode).")
