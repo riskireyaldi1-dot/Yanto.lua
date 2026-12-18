@@ -1,12 +1,11 @@
---[[ YantoHub v4.0 - Delta Compatible
-- FIX oscillation/rubberband: cap script speed, jangan pakai speed native raksasa (327.9M)
-- FIX anti-oscillation detector
-- FIX sticky target (tidak bolak-balik pack)
-- FIX rarity filter: mode MIN/EXACT/MAX + Immortal + pickBest deterministik
-- FIX place/finish delay benar-benar jalan + finish pad fallback
-- FIX findPlacePrompt luas + PLACE_WORDS finish/complete/submit/sell/hatch
-- FIX prompt wait tidak CFrame berulang
-- Semua fix v3.9 tetap ada (drop-pickup, portal route, noclip Y-aware, cleanup, preview, CanvasSize, track)
+--[[ YantoHub v4.2 - Simple Farm (Remote Mode)
+- NEW: Auto-scan RemoteEvent/RemoteFunction (steal/place/open/sell)
+- NEW: Simple Farm mode -> fire remote langsung (skip movement)
+- NEW: 8 pola argumen (pack, pack.Name, ID, player, dll)
+- NEW: Auto-fallback ke movement kalau remote gagal
+- NEW: Auto Open optional setelah place
+- NEW: Debug remotes list
+- Semua v4.1 tetap ada (CFrame stepper, drop-pickup, finish delay)
 ]]
 
 local Players = game:GetService("Players")
@@ -14,6 +13,7 @@ local CollectionService = game:GetService("CollectionService")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local VirtualUser = game:GetService("VirtualUser")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
@@ -22,20 +22,20 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v4.0 (Delta Compatible)...")
+print("[YantoHub] Loading v4.2 (Simple Farm Remote Mode)...")
 
 -- ============================================================
 -- SETTINGS & STATE
 -- ============================================================
 local Settings = {
     walkSpeed = 250, speedX2 = false, lockSpeed = false,
-    maxScriptSpeed = 800, -- FIX: cap keras speed script (jangan ikut speed native jutaan)
+    maxScriptSpeed = 800,
     previewPack = true, previewAll = false,
-    autoSteal = false, stealMin = "Mythical", unknownOK = false,
-    rarityMode = "exact", -- "min" (selected or higher), "max" (selected or lower), "exact"
-    autoTeleport = true, stealDelay = 1.0, standStillTime = 0.8,
-    postPlaceWait = 3.0,
-    finishDelay = 3.0,
+    autoSteal = false, stealMin = "Mythical", unknownOK = true,
+    rarityMode = "min",
+    autoTeleport = true, stealDelay = 0.8, standStillTime = 0.8,
+    postPlaceWait = 2.5,
+    finishDelay = 2.5,
     placePromptTimeout = 6.0,
     placeFinishTimeout = 5.0,
     noclipApproach = true, noclipEscape = true, noclipSpeed = 600,
@@ -46,6 +46,12 @@ local Settings = {
     portalSearchRadius = 600,
     slowWalkSpeed = 80,
     dropPickupTimeout = 8.0,
+    moveStepStuds = 60,
+    moveInterval = 0.05,
+    -- NEW v4.2
+    useRemoteFarm = true,
+    autoOpen = false,
+    remoteFireCooldown = 0.3,
 }
 
 local State = {
@@ -57,9 +63,14 @@ local State = {
     postTpCooldown = 0, lastDebugText = "",
     touchedParts = {}, lastTouchedSummary = "-", noclipActive = false,
     activeTargetPath = nil, activeTargetUntil = 0,
-    lastMoveDir = nil, dirFlipCount = 0, lastFlipT = 0, oscillationUntil = 0,
     lastFinishDelayApplied = 0,
+    lastRemoteFireAt = 0,
 }
+
+local function step(name, detail)
+    State.lastStep = name
+    State.lastStepDetail = tostring(detail or "")
+end
 
 local RARITY_ORDER = {"Primordial","Eternal","Omniversal","Immortal","Divine","Cosmic","Mythical","Legendary","Epic","Rare","Uncommon","Common","Exclusive"}
 local RARITY_INDEX = {}
@@ -78,6 +89,12 @@ local DROP_WORDS = {"drop","jatuh","taruh","let go","lepaskan","release","throw"
 local PICKUP_WORDS = {"pickup","pick up","ambil","grab","collect","raise","angkat"}
 local PORTAL_WORDS = {"portal","teleport","gate","finish","exit","return","lobby","base","home"}
 local FINISH_PAD_WORDS = {"finish","place","deliver","submit","sell","hatch","store","simpan","taruh","complete","selesai","zone","pad"}
+
+-- v4.2: Remote name patterns
+local STEAL_REMOTE_HINTS = {"steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
+local PLACE_REMOTE_HINTS = {"place","drop","deliver","store","taruh","simpan","submit","finish","complete","putpack","placepack","deliverpack"}
+local OPEN_REMOTE_HINTS = {"open","hatch","unbox","buka","reveal","openpack"}
+local SELL_REMOTE_HINTS = {"sell","jual","convert","sellall","sellunit"}
 
 -- ============================================================
 -- THEME & UI HELPER
@@ -174,7 +191,7 @@ end
 local function fmtVec(v) return string.format("%.1f,%.1f,%.1f", v.X, v.Y, v.Z) end
 
 -- ============================================================
--- CHARACTER & SAFE SPEED (FIX BESAR)
+-- CHARACTER & SAFE SPEED
 -- ============================================================
 local function getCharacter() return LocalPlayer.Character end
 local function getHumanoid()
@@ -195,10 +212,6 @@ end
 
 local function getRunSpeed()
     local base = Settings.walkSpeed or 250
-    -- FIX: jangan pakai lastGameWalkSpeed kalau raksasa
-    if State.lastGameWalkSpeed and State.lastGameWalkSpeed > 0 and State.lastGameWalkSpeed <= (Settings.maxScriptSpeed or 800) then
-        base = math.max(base, State.lastGameWalkSpeed)
-    end
     if Settings.speedX2 then base = base * 2 end
     return clampScriptSpeed(base)
 end
@@ -209,12 +222,6 @@ local function applySpeedForce()
         if hum.WalkSpeed ~= 0 then pcall(function() hum.WalkSpeed = 0 end) end
         return
     end
-    if tick() < State.oscillationUntil then
-        -- anti-oscillation: paksa speed rendah aman
-        local safe = math.min(16, Settings.walkSpeed or 16)
-        if math.abs(hum.WalkSpeed - safe) > 1 then pcall(function() hum.WalkSpeed = safe end) end
-        return
-    end
     if State.dynamicSpeedNow > 0 then
         local target = clampScriptSpeed(State.dynamicSpeedNow)
         if math.abs(hum.WalkSpeed - target) > 0.5 then
@@ -222,61 +229,15 @@ local function applySpeedForce()
         end
         return
     end
-    if not Settings.lockSpeed then
-        -- FIX: hanya rekam speed game kalau wajar; jangan restore nilai raksasa
-        local cur = hum.WalkSpeed
-        if cur > 0 and cur <= (Settings.maxScriptSpeed or 800) then
-            State.lastGameWalkSpeed = cur
-        else
-            State.nativeSpeedRaw = cur
-        end
-        return
+    if Settings.lockSpeed then
+        local target = getRunSpeed()
+        if math.abs(hum.WalkSpeed - target) > 0.5 then pcall(function() hum.WalkSpeed = target end) end
     end
-    local target = getRunSpeed()
-    if math.abs(hum.WalkSpeed - target) > 0.5 then pcall(function() hum.WalkSpeed = target end) end
-end
-
--- anti-oscillation detector global
-local function trackMovementOscillation(root)
-    if not root then return end
-    local now = tick()
-    if now < State.oscillationUntil then return end
-    local vel = root.AssemblyLinearVelocity
-    local flat = Vector3.new(vel.X, 0, vel.Z)
-    if flat.Magnitude < 5 then return end
-    local dir = flat.Unit
-    if State.lastMoveDir then
-        local dot = State.lastMoveDir:Dot(dir)
-        if dot < -0.3 then
-            if now - State.lastFlipT < 0.8 then
-                State.dirFlipCount = State.dirFlipCount + 1
-            else
-                State.dirFlipCount = 1
-            end
-            State.lastFlipT = now
-            if State.dirFlipCount >= 5 then
-                State.oscillationUntil = now + 2.0
-                State.dirFlipCount = 0
-                State.dynamicSpeedNow = 0
-                State.standstill = false
-                pcall(function()
-                    local h = getHumanoid()
-                    if h then h.WalkSpeed = 16; h:Move(Vector3.zero, false) end
-                end)
-                step("OSCILLATION_STOP", "flips detected, speed reset")
-            end
-        else
-            if now - State.lastFlipT > 1.0 then State.dirFlipCount = 0 end
-        end
-    end
-    State.lastMoveDir = dir
 end
 
 track(RunService.Heartbeat:Connect(function()
     if not alive then return end
     applySpeedForce()
-    local r = getRootPart()
-    if r and not State.standstill then trackMovementOscillation(r) end
 end))
 
 -- ============================================================
@@ -415,7 +376,6 @@ local function isStealPrompt(p)
     local a = string.lower(tostring(p.ActionText or ""))
     local o = string.lower(tostring(p.ObjectText or ""))
     local combined = l .. " " .. a .. " " .. o
-    -- drop/pickup/place/finish bukan steal
     for _, w in ipairs(DROP_WORDS) do
         if string.find(combined, w, 1, true) then return false end
     end
@@ -670,6 +630,14 @@ local function isCarryingPack()
     return false
 end
 
+-- v4.2: cek pack pindah/done (dipakai remote verify)
+local function isPackGoneOrCarried(pack)
+    if isCarryingPack() then return true, "carrying" end
+    if not pack or not pack.Parent then return true, "gone" end
+    if isOwn(pack) or isPackInPlaced(pack) then return true, "in_plot" end
+    return false, "still_in_spawn"
+end
+
 -- ============================================================
 -- COLLECT & SCAN
 -- ============================================================
@@ -763,12 +731,12 @@ local failedUntil = setmetatable({}, { __mode = "k" })
 local function rarityPasses(info, minScore)
     local score = getRarityScore(info.rarity)
     if info.rarity then
-        local mode = Settings.rarityMode or "exact"
+        local mode = Settings.rarityMode or "min"
         if mode == "min" then
             return score <= minScore, score
         elseif mode == "max" then
             return score >= minScore, score
-        else -- exact
+        else
             return score == minScore, score
         end
     else
@@ -807,11 +775,11 @@ local function scanPacks()
                 end
                 if not skip then
                     local prompt, isEn = getStealPrompt(obj, root.Position)
-                    if not prompt then stats.noprompt = stats.noprompt + 1
+                    if not prompt and not Settings.useRemoteFarm then stats.noprompt = stats.noprompt + 1
                     else
-                        if not isEn then stats.dis = stats.dis + 1 end
+                        if prompt and not isEn then stats.dis = stats.dis + 1 end
                         stats.ok = stats.ok + 1
-                        out[#out + 1] = { obj=obj, prompt=prompt, promptEnabled=isEn, info=info, score=score, dist=(pos-root.Position).Magnitude, origin=e.origin }
+                        out[#out + 1] = { obj=obj, prompt=prompt, promptEnabled=isEn or false, info=info, score=score, dist=(pos-root.Position).Magnitude, origin=e.origin }
                     end
                 end
             end
@@ -821,13 +789,10 @@ local function scanPacks()
 end
 
 local function pickBest(list)
-    local best = nil
-    local reason = "none"
+    local best, reason = nil, "none"
     for _, c in ipairs(list) do
-        -- prioritas prompt enabled; kalau disabled hanya kalau top tier dan tidak ada enabled
         if best == nil then
-            best = c
-            reason = c.promptEnabled and "en_true" or "en_false"
+            best = c; reason = c.promptEnabled and "en_true" or "en_false"
         else
             local cEn = c.promptEnabled and 1 or 0
             local bEn = best.promptEnabled and 1 or 0
@@ -837,14 +802,12 @@ local function pickBest(list)
                 if c.score < best.score then better = true
                 elseif c.score == best.score and c.dist < best.dist then better = true
                 elseif c.score == best.score and c.dist == best.dist then
-                    local cn = c.obj:GetFullName(); local bn = best.obj:GetFullName()
-                    if cn < bn then better = true end
+                    if c.obj:GetFullName() < best.obj:GetFullName() then better = true end
                 end
             end
             if better then best = c; reason = cEn == 1 and "en_true" or "en_false" end
         end
     end
-    -- Sticky target: kalau target aktif masih ada di list, pakai itu
     if State.activeTargetPath and tick() < State.activeTargetUntil then
         for _, c in ipairs(list) do
             if c.obj:GetFullName() == State.activeTargetPath then
@@ -855,272 +818,371 @@ local function pickBest(list)
     return best, reason
 end
 
-local function step(name, detail) State.lastStep = name; State.lastStepDetail = tostring(detail or "") end
+-- ============================================================
+-- v4.2: SIMPLE FARM - REMOTE SCANNER & FIRER
+-- ============================================================
+local remoteCache = {
+    steal = {}, place = {}, open = {}, sell = {},
+    scannedAt = 0,
+    lastGoodSteal = nil,
+    lastGoodPlace = nil,
+    lastGoodStealArgIndex = nil,
+    lastGoodPlaceArgIndex = nil,
+}
+
+local function classifyRemoteName(name)
+    local l = string.lower(name)
+    for _, w in ipairs(STEAL_REMOTE_HINTS) do
+        if string.find(l, w, 1, true) then return "steal" end
+    end
+    for _, w in ipairs(PLACE_REMOTE_HINTS) do
+        if string.find(l, w, 1, true) then return "place" end
+    end
+    for _, w in ipairs(OPEN_REMOTE_HINTS) do
+        if string.find(l, w, 1, true) then return "open" end
+    end
+    for _, w in ipairs(SELL_REMOTE_HINTS) do
+        if string.find(l, w, 1, true) then return "sell" end
+    end
+    return nil
+end
+
+local function scanRemotes(force)
+    if not force and tick() - remoteCache.scannedAt < 30 then return remoteCache end
+    remoteCache.steal = {}
+    remoteCache.place = {}
+    remoteCache.open = {}
+    remoteCache.sell = {}
+    remoteCache.scannedAt = tick()
+    local seen = {}
+    local roots = { ReplicatedStorage, workspace }
+    for _, root in ipairs(roots) do
+        local ok, desc = pcall(function() return root:GetDescendants() end)
+        if ok and desc then
+            for _, d in ipairs(desc) do
+                if not seen[d] and (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
+                    seen[d] = true
+                    local kind = classifyRemoteName(d.Name)
+                    if kind and remoteCache[kind] then
+                        table.insert(remoteCache[kind], d)
+                    end
+                end
+            end
+        end
+    end
+    return remoteCache
+end
+
+local function getPackIdFromAttrs(pack)
+    if not pack then return nil end
+    for k, v in pairs(pack:GetAttributes()) do
+        local l = string.lower(k)
+        if (string.find(l, "id", 1, true) or string.find(l, "index", 1, true))
+           and (type(v) == "number" or type(v) == "string") then
+            return v
+        end
+    end
+    for _, c in ipairs(pack:GetChildren()) do
+        if c:IsA("ValueBase") then
+            local l = string.lower(c.Name)
+            if string.find(l, "id", 1, true) or string.find(l, "index", 1, true) then
+                local ok, v = pcall(function() return c.Value end)
+                if ok and (type(v) == "number" or type(v) == "string") then return v end
+            end
+        end
+    end
+    return nil
+end
+
+local function buildArgPatterns(pack)
+    local pid = getPackIdFromAttrs(pack)
+    local patterns = {}
+    local function add(args)
+        local clean = {}
+        for _, a in ipairs(args) do if a ~= nil then table.insert(clean, a) end end
+        if #clean > 0 or #args == 0 then table.insert(patterns, clean) end
+    end
+    add({pack})
+    add({pack.Name})
+    add({pack:GetFullName()})
+    add({pid})
+    add({pack, pid})
+    add({LocalPlayer})
+    add({pack, LocalPlayer})
+    add({})
+    return patterns
+end
+
+local function fireRemote(remote, args)
+    local ok, err = pcall(function()
+        if remote:IsA("RemoteEvent") then
+            remote:FireServer(unpack(args))
+        else
+            remote:InvokeServer(unpack(args))
+        end
+    end)
+    return ok, err
+end
+
+local function canFireRemoteNow()
+    local cd = Settings.remoteFireCooldown or 0.3
+    if tick() - State.lastRemoteFireAt < cd then return false end
+    State.lastRemoteFireAt = tick()
+    return true
+end
+
+local function tryRemoteSteal(pack)
+    local remotes = scanRemotes()
+    if not remotes.steal or #remotes.steal == 0 then
+        return false, "no_steal_remote"
+    end
+    if not canFireRemoteNow() then
+        task.wait(0.05)
+    end
+    local patterns = buildArgPatterns(pack)
+    local order = {}
+    -- kalau pernah sukses, prioritaskan remote & arg index yg sama
+    if remoteCache.lastGoodSteal then
+        table.insert(order, { remote = remoteCache.lastGoodSteal, argIdx = remoteCache.lastGoodStealArgIndex or 1 })
+    end
+    for _, r in ipairs(remotes.steal) do
+        if not remoteCache.lastGoodSteal or r ~= remoteCache.lastGoodSteal then
+            table.insert(order, { remote = r, argIdx = nil })
+        end
+    end
+
+    for _, item in ipairs(order) do
+        local remote = item.remote
+        if remote and remote.Parent then
+            if item.argIdx and patterns[item.argIdx] then
+                fireRemote(remote, patterns[item.argIdx])
+                local verifyStart = tick()
+                while tick() - verifyStart < 0.5 do
+                    if isPackGoneOrCarried(pack) then
+                        return true, remote:GetFullName() .. "#" .. item.argIdx
+                    end
+                    task.wait(0.05)
+                end
+            else
+                for idx, args in ipairs(patterns) do
+                    fireRemote(remote, args)
+                    local verifyStart = tick()
+                    while tick() - verifyStart < 0.4 do
+                        if isPackGoneOrCarried(pack) then
+                            remoteCache.lastGoodSteal = remote
+                            remoteCache.lastGoodStealArgIndex = idx
+                            return true, remote:GetFullName() .. "#" .. idx
+                        end
+                        task.wait(0.05)
+                    end
+                end
+            end
+        end
+    end
+    return false, "remote_steal_no_effect"
+end
+
+local function tryRemotePlace(pack)
+    local remotes = scanRemotes()
+    if not remotes.place or #remotes.place == 0 then
+        return false, "no_place_remote"
+    end
+    if not canFireRemoteNow() then task.wait(0.05) end
+    local wasCarrying = isCarryingPack()
+    local patterns = pack and buildArgPatterns(pack) or { {}, {LocalPlayer} }
+    local order = {}
+    if remoteCache.lastGoodPlace then
+        table.insert(order, { remote = remoteCache.lastGoodPlace, argIdx = remoteCache.lastGoodPlaceArgIndex or 1 })
+    end
+    for _, r in ipairs(remotes.place) do
+        if not remoteCache.lastGoodPlace or r ~= remoteCache.lastGoodPlace then
+            table.insert(order, { remote = r, argIdx = nil })
+        end
+    end
+
+    for _, item in ipairs(order) do
+        local remote = item.remote
+        if remote and remote.Parent then
+            if item.argIdx and patterns[item.argIdx] then
+                fireRemote(remote, patterns[item.argIdx])
+                local verifyStart = tick()
+                while tick() - verifyStart < 1.0 do
+                    if wasCarrying and not isCarryingPack() then
+                        return true, remote:GetFullName() .. "#" .. item.argIdx
+                    end
+                    task.wait(0.1)
+                end
+            else
+                for idx, args in ipairs(patterns) do
+                    fireRemote(remote, args)
+                    local verifyStart = tick()
+                    while tick() - verifyStart < 0.8 do
+                        if wasCarrying and not isCarryingPack() then
+                            remoteCache.lastGoodPlace = remote
+                            remoteCache.lastGoodPlaceArgIndex = idx
+                            return true, remote:GetFullName() .. "#" .. idx
+                        end
+                        task.wait(0.1)
+                    end
+                end
+            end
+        end
+    end
+    return false, "remote_place_no_effect"
+end
+
+local function tryRemoteOpen()
+    local remotes = scanRemotes()
+    if not remotes.open or #remotes.open == 0 then return false, "no_open_remote" end
+    local okAny = false
+    for _, remote in ipairs(remotes.open) do
+        local ok = fireRemote(remote, {})
+        if ok then okAny = true end
+    end
+    return okAny, okAny and "opened" or "open_failed"
+end
 
 -- ============================================================
--- RUN NOCLIP (FIX: cap speed, anti-oscillation, Y-aware)
+-- CFrame STEPPER
 -- ============================================================
-local function runNoclipTo(targetPos, opts)
+local function cframeMoveTo(targetPos, opts)
     opts = opts or {}
     local root = getRootPart(); local hum = getHumanoid()
     if not root or not hum then return false, "no_char", 0 end
     if hum.Health <= 0 then return false, "dead", 0 end
-    local speed = clampScriptSpeed(opts.speed or math.max(getRunSpeed(), Settings.noclipSpeed or 600))
-    local maxTime = opts.maxTime or 12
+    if not targetPos then return false, "no_target", 0 end
+    local stepDist = math.clamp(opts.stepDist or Settings.moveStepStuds or 60, 1, 200)
+    local interval = math.clamp(opts.interval or Settings.moveInterval or 0.05, 0.01, 0.2)
+    local maxTime = opts.maxTime or 20
+    local stopDist = opts.stopDist or 4
     local minTravel = opts.minTravel or 0
-    local prevWalkSpeed = hum.WalkSpeed
+    local useNoclip = opts.noclip and true or false
+    local prevStandstill = State.standstill
+    State.standstill = true
+    if useNoclip then setNoclip(true) end
 
-    local prevDynamic = State.dynamicSpeedNow
-    State.dynamicSpeedNow = speed
-    State.standstill = false
-    setNoclip(true)
+    pcall(function()
+        root.Anchored = false
+        if hum then
+            hum.WalkSpeed = 0
+            hum:Move(Vector3.zero, false)
+            hum.PlatformStand = false
+            hum.Sit = false
+        end
+        root.AssemblyLinearVelocity = Vector3.zero
+        root.AssemblyAngularVelocity = Vector3.zero
+    end)
 
     local startPos = root.Position
     local maxTravel = 0
     local startT = tick()
-    local lastPos = startPos
     local stuck = 0
-    local revertCount = 0
-    local lastRefresh = 0
-    local lastPosCheck = startPos
-    local flipCount = 0
-    local lastDir = nil
-
-    pcall(function()
-        root.Anchored = false
-        hum.AutoRotate = true
-        hum.PlatformStand = false
-        hum.Sit = false
-        hum.WalkSpeed = speed
-    end)
+    local okMove, reason = true, "ok"
 
     while alive and (tick() - startT) < maxTime do
-        if tick() < State.oscillationUntil then
-            break
-        end
         local cur = root.Position
         local travelled = (cur - startPos).Magnitude
         if travelled > maxTravel then maxTravel = travelled end
-
-        local diff = targetPos - cur
-        local diffH = Vector3.new(diff.X, 0, diff.Z)
-        local distH = diffH.Magnitude
-        local dist3D = diff.Magnitude
-
-        if distH < 4 and math.abs(diff.Y) < 6 then break end
-        if targetPos and dist3D < 4 then break end
-        if (not targetPos) and maxTravel >= minTravel then break end
-        if minTravel > 0 and maxTravel >= minTravel and targetPos and distH < 100 then break end
-
-        if tick() - lastRefresh > 0.25 then
-            setNoclip(true)
-            pcall(function()
-                if root.Anchored then root.Anchored = false end
-                if hum.PlatformStand then hum.PlatformStand = false end
-                if hum.Sit then hum.Sit = false end
-            end)
-            lastRefresh = tick()
-        end
-
-        if distH > 0.1 then
-            local dir = diffH.Unit
-            if lastDir then
-                if lastDir:Dot(dir) < -0.3 then
-                    flipCount = flipCount + 1
-                    if flipCount >= 4 then
-                        State.oscillationUntil = tick() + 1.5
-                        break
-                    end
-                else
-                    flipCount = 0
-                end
-            end
-            lastDir = dir
-            pcall(function()
-                hum.WalkSpeed = speed
-                hum:Move(dir, false)
-            end)
-        elseif math.abs(diff.Y) >= 1.5 then
-            local newY = cur.Y + math.clamp(diff.Y, -20, 20)
-            pcall(function()
-                root.CFrame = CFrame.new(Vector3.new(cur.X, newY, cur.Z))
-            end)
-        end
-
-        if (cur - lastPos).Magnitude < 0.3 then
-            stuck = stuck + 1
-            if stuck >= 6 then
-                -- jangan nudge besar; coba lompat kecil arah target max 15 studs
-                local dir3 = diff.Magnitude > 0.1 and diff.Unit or Vector3.new(1, 0, 0)
-                local nudge = cur + dir3 * math.min(15, math.max(5, dist3D))
-                local before = root.Position
-                pcall(function()
-                    root.Anchored = false
-                    root.CFrame = CFrame.new(nudge)
-                end)
-                task.wait(0.03)
-                local after = root.Position
-                if (after - before).Magnitude < 2 and dist3D > 10 then
-                    revertCount = revertCount + 1
-                    if revertCount >= 3 then
-                        local names = {}
-                        local okP, parts = pcall(function()
-                            return workspace:GetPartBoundsInRadius(root.Position, 12)
-                        end)
-                        if okP and parts then
-                            for _, p in ipairs(parts) do
-                                if p:IsA("BasePart") and p ~= root and p.Name ~= "" then
-                                    names[#names + 1] = p.Name
-                                    if #names >= 5 then break end
-                                end
-                            end
-                        end
-                        if #names > 0 then State.lastTouchedSummary = table.concat(names, ",") end
-                        State.dynamicSpeedNow = prevDynamic
-                        setNoclip(false)
-                        pcall(function()
-                            hum:Move(Vector3.zero, false)
-                            hum.WalkSpeed = clampScriptSpeed(prevWalkSpeed > 0 and prevWalkSpeed or getRunSpeed())
-                        end)
-                        return false, "blocked_revert", maxTravel
-                    end
-                else
-                    revertCount = 0
-                end
-                stuck = 0
-            end
-        else
-            stuck = 0
-            revertCount = 0
-        end
-
-        lastPos = cur
-        task.wait(0.05)
-    end
-
-    State.dynamicSpeedNow = prevDynamic
-    setNoclip(false)
-    task.wait(0.12)
-    pcall(function()
-        if hum then
-            hum:Move(Vector3.zero, false)
-            hum.WalkSpeed = clampScriptSpeed(prevWalkSpeed > 0 and prevWalkSpeed or getRunSpeed())
-        end
-    end)
-
-    local finalDiff = targetPos and (targetPos - root.Position) or Vector3.zero
-    local finalDistH = Vector3.new(finalDiff.X, 0, finalDiff.Z).Magnitude
-    if targetPos and finalDistH > 20 then return false, "not_reached", maxTravel end
-    if minTravel > 0 and maxTravel < minTravel then return false, "short_" .. math.floor(maxTravel), maxTravel end
-    return true, "ok", maxTravel
-end
-
-local function progressiveTeleport(targetPos, opts)
-    opts = opts or {}
-    local root = getRootPart(); local hum = getHumanoid()
-    if not root or not hum then return false, "no_char", 0 end
-    local stepDist = math.clamp(opts.stepDist or 50, 8, 80)
-    local interval = opts.interval or 0.06
-    local maxTime = opts.maxTime or 8
-    local stopDist = opts.stopDist or 4
-    local startT = tick()
-    local startPos = root.Position
-    local prevDyn = State.dynamicSpeedNow
-    local prevWalk = hum.WalkSpeed
-    State.dynamicSpeedNow = clampScriptSpeed(opts.speed or Settings.noclipSpeed or 600)
-    State.standstill = false
-    setNoclip(true)
-    local stuck = 0
-
-    while alive and (tick() - startT) < maxTime do
-        if tick() < State.oscillationUntil then break end
-        local cur = root.Position
         local diff = targetPos - cur
         local dist = diff.Magnitude
-        if dist <= stopDist then
-            State.dynamicSpeedNow = prevDyn
-            setNoclip(false)
-            pcall(function() hum.WalkSpeed = clampScriptSpeed(prevWalk > 0 and prevWalk or getRunSpeed()) end)
-            return true, "ok", (cur - startPos).Magnitude
-        end
-        local newPos = cur + diff.Unit * math.min(stepDist, dist)
+        if dist <= stopDist then break end
+        if minTravel > 0 and maxTravel >= minTravel and dist < 100 then break end
+
+        local stepLen = math.min(stepDist, dist)
+        if dist < stepDist * 2 then stepLen = math.max(1, dist * 0.5) end
+        local newPos = cur + diff.Unit * stepLen
         local before = cur
-        local ok = pcall(function()
+        local okStep = pcall(function()
             root.Anchored = false
-            if hum then hum.PlatformStand = false; hum.Sit = false end
+            if hum then
+                hum.WalkSpeed = 0
+                hum.PlatformStand = false
+                hum.Sit = false
+            end
             root.AssemblyLinearVelocity = Vector3.zero
             root.AssemblyAngularVelocity = Vector3.zero
             root.CFrame = CFrame.new(newPos)
         end)
-        if not ok then
-            State.dynamicSpeedNow = prevDyn
-            setNoclip(false)
-            return false, "cframe_error", (cur - startPos).Magnitude
-        end
+        if not okStep then okMove = false; reason = "cframe_error"; break end
         task.wait(interval)
         local after = root.Position
-        if (after - before).Magnitude < 1.5 then
+        if (after - before).Magnitude < 1.0 and stepLen > 3 then
             stuck = stuck + 1
-            if stuck >= 4 then
-                State.dynamicSpeedNow = prevDyn
-                setNoclip(false)
-                return false, "tp_reverted", (after - startPos).Magnitude
-            end
+            if stuck >= 4 then okMove = false; reason = "blocked_revert"; break end
         else
             stuck = 0
         end
     end
-    State.dynamicSpeedNow = prevDyn
-    setNoclip(false)
-    return false, "timeout", (root.Position - startPos).Magnitude
+
+    if useNoclip then setNoclip(false) end
+    State.standstill = prevStandstill
+    pcall(function()
+        if hum then hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end
+        root.AssemblyLinearVelocity = Vector3.zero
+    end)
+
+    if not okMove then return false, reason, maxTravel end
+    local finalDiff = (targetPos - root.Position).Magnitude
+    if finalDiff > math.max(stopDist * 2, 12) then return false, "not_reached", maxTravel end
+    if minTravel > 0 and maxTravel < minTravel then return false, "short_" .. math.floor(maxTravel), maxTravel end
+    return true, "ok", maxTravel
+end
+
+local function runNoclipTo(targetPos, opts)
+    opts = opts or {}
+    local root = getRootPart(); if not root then return false, "no_char", 0 end
+    local dist = (targetPos - root.Position).Magnitude
+    local stepDist = opts.stepDist or Settings.moveStepStuds or 60
+    local interval = opts.interval or Settings.moveInterval or 0.05
+    local speed = stepDist / interval
+    local maxTime = opts.maxTime or math.clamp(dist / math.max(speed, 100) * 1.5 + 2, 5, 30)
+    return cframeMoveTo(targetPos, {
+        stepDist = stepDist, interval = interval, maxTime = maxTime,
+        stopDist = opts.stopDist or 4, minTravel = opts.minTravel or 0, noclip = true,
+    })
+end
+
+local function progressiveTeleport(targetPos, opts)
+    opts = opts or {}
+    return cframeMoveTo(targetPos, {
+        stepDist = opts.stepDist or 50, interval = opts.interval or 0.05,
+        maxTime = opts.maxTime or 12, stopDist = opts.stopDist or 4, noclip = true,
+    })
 end
 
 -- ============================================================
--- ENTER BASE NATURAL (FIX speed aman)
+-- ENTER BASE NATURAL
 -- ============================================================
 local function enterBaseNatural(homePos)
     local root = getRootPart(); local hum = getHumanoid()
     if not root or not hum or not homePos then return false, "no_char_or_home" end
     if hum.Health <= 0 then return false, "dead" end
-    local prevWalk = hum.WalkSpeed
     local cur = root.Position
     local toHome = homePos - cur
     local distHome = toHome.Magnitude
 
     if Settings.autoTeleport and distHome > Settings.entryTpDist + 20 then
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
-        setNoclip(false)
-        local before = root.Position
-        pcall(function()
-            root.Anchored = false
-            root.CFrame = CFrame.new(tpTarget + Vector3.new(0, 5, 0))
-            root.AssemblyLinearVelocity = Vector3.zero
-        end)
-        State.postTpCooldown = tick() + 1.0
-        step("TP_OUTSIDE_BASE", fmtVec(tpTarget) .. " dist=" .. math.floor(Settings.entryTpDist))
-        task.wait(0.35)
-        local after = root.Position
-        local distNow = (homePos - after).Magnitude
-        if (after - before).Magnitude < 5 and distNow > Settings.entryTpDist + 300 then
-            step("TP_BASE_REVERTED", "distNow=" .. math.floor(distNow))
-            local okP, rP = progressiveTeleport(homePos, {
-                stepDist = 50,
-                maxTime = math.clamp(distNow / 1200 + 2, 6, 18),
-                stopDist = math.max(12, Settings.entryTpDist * 0.5),
-            })
-            step("TP_BASE_PROGRESSIVE", tostring(rP))
-            if not okP then return false, "tp_base_failed:" .. tostring(rP) end
+        step("TP_OUTSIDE_BASE", fmtVec(tpTarget))
+        local okP, rP = cframeMoveTo(tpTarget + Vector3.new(0, 3, 0), {
+            stepDist = Settings.moveStepStuds or 60,
+            interval = Settings.moveInterval or 0.05,
+            maxTime = math.clamp(distHome / 1200 + 3, 4, 30),
+            stopDist = 10, noclip = false,
+        })
+        step("TP_BASE_RESULT", tostring(rP))
+        if not okP then
+            local okP2, rP2 = progressiveTeleport(homePos, { stepDist = 50, maxTime = math.clamp(distHome / 1000 + 3, 5, 25), stopDist = 10 })
+            step("TP_BASE_PROGRESSIVE", tostring(rP2))
+            if not okP2 then return false, "tp_base_failed:" .. tostring(rP2) end
         end
     elseif distHome > 400 then
-        local okN, rN, trN = runNoclipTo(homePos, {
-            speed = clampScriptSpeed(math.max(getRunSpeed(), Settings.noclipSpeed or 600)),
-            maxTime = math.clamp(distHome / 1000 * 1.5, 8, 30),
-        })
+        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / 1000 * 1.5, 6, 30) })
         step("BASE_NOCLIP_RUN", tostring(rN) .. " trav=" .. math.floor(trN or 0))
     end
 
-    setNoclip(false); task.wait(0.2)
-    local speed = clampScriptSpeed(getRunSpeed())
+    setNoclip(false); task.wait(0.15)
+    local speed = math.min(getRunSpeed(), 300)
     State.standstill = false
     pcall(function()
         root.Anchored = false
@@ -1128,25 +1190,23 @@ local function enterBaseNatural(homePos)
         hum.AutoRotate = true
         hum.PlatformStand = false
     end)
-    local startT = tick(); local lastPos = root.Position; local stuck = 0; local maxDur = 10
+    local startT = tick(); local lastPos = root.Position; local stuck = 0; local maxDur = 8
     step("ENTER_BASE_NATURAL", "from=" .. fmtVec(root.Position))
     while alive and (tick() - startT) < maxDur do
-        if tick() < State.oscillationUntil then break end
         local cur2 = root.Position; local dist = (homePos - cur2).Magnitude
         if dist < 8 then break end
         local dir = homePos - cur2
         local dirH = Vector3.new(dir.X, 0, dir.Z)
-        if dirH.Magnitude > 0.1 then pcall(function() hum.WalkSpeed = speed; hum:Move(dirH.Unit, false) end) end
+        if dirH.Magnitude > 0.1 then
+            pcall(function() hum.WalkSpeed = speed; hum:Move(dirH.Unit, false) end)
+        end
         if (cur2 - lastPos).Magnitude < 0.3 then
             stuck = stuck + 1
             if stuck > 6 then pcall(function() hum.Jump = true; hum:ChangeState(Enum.HumanoidStateType.Jumping) end); stuck = 0 end
         else stuck = 0 end
         lastPos = cur2; task.wait(0.05)
     end
-    pcall(function()
-        hum:Move(Vector3.zero, false)
-        hum.WalkSpeed = clampScriptSpeed(prevWalk > 0 and prevWalk or getRunSpeed())
-    end)
+    pcall(function() hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end)
     local finalDist = (homePos - root.Position).Magnitude
     step("ENTERED_BASE", "finalDist=" .. math.floor(finalDist))
     if finalDist > 150 then return false, "base_not_reached:" .. math.floor(finalDist) end
@@ -1176,7 +1236,7 @@ local function verifyPackDeliveredSafe(pack, waitTime)
 end
 
 local function waitFinishDelay(pack)
-    local delay = Settings.finishDelay or 3.0
+    local delay = Settings.finishDelay or 2.5
     step("FINISH_DELAY", tostring(delay) .. "s")
     State.standstill = true
     local t0 = tick()
@@ -1187,10 +1247,6 @@ local function waitFinishDelay(pack)
     end
     State.standstill = false
     State.lastFinishDelayApplied = tick()
-    pcall(function()
-        local h = getHumanoid()
-        if h and h.WalkSpeed == 0 then h.WalkSpeed = clampScriptSpeed(getRunSpeed()) end
-    end)
 end
 
 -- ============================================================
@@ -1239,46 +1295,27 @@ end
 local function tryDropPickup(pack)
     local root = getRootPart()
     if not root then return false, "no_root" end
-    if not isCarryingPack() then
-        step("DROP_NOT_CARRYING", "pack tidak sedang di-carry")
-        return false, "not_carrying"
-    end
+    if not isCarryingPack() then return false, "not_carrying" end
     local dropP = findDropPrompt(pack)
-    if not dropP then
-        step("DROP_NO_PROMPT", "tidak ada drop prompt di pack/char/root")
-        return false, "no_drop_prompt"
-    end
-    step("DROP_TRIGGER", dropP.Name .. " (ActionText=" .. tostring(dropP.ActionText) .. ")")
+    if not dropP then step("DROP_NO_PROMPT", "none"); return false, "no_drop_prompt" end
+    step("DROP_TRIGGER", dropP.Name)
     local ok, method = triggerPrompt(dropP, root)
-    if not ok then
-        step("DROP_FIRE_FAIL", tostring(method))
-        return false, "drop_fire_fail_" .. tostring(method)
-    end
+    if not ok then step("DROP_FIRE_FAIL", tostring(method)); return false, "drop_fire_fail_" .. tostring(method) end
 
     local t0 = tick()
     while alive and tick() - t0 < 2.5 do
         if not isCarryingPack() then break end
         task.wait(0.1)
     end
-    if isCarryingPack() then
-        step("DROP_STILL_CARRYING", "prompt fire tapi pack masih nempel")
-        return false, "still_carrying_after_drop"
-    end
-
+    if isCarryingPack() then step("DROP_STILL_CARRYING", "prompt fire tapi masih nempel"); return false, "still_carrying_after_drop" end
     local packPos = getPos(pack)
-    if not packPos then
-        step("DROP_PACK_GONE", "pack hilang setelah drop")
-        return false, "pack_gone_after_drop"
-    end
-    local distToPack = (packPos - root.Position).Magnitude
-    step("DROP_SUCCESS", "pack di " .. fmtVec(packPos) .. " dist=" .. math.floor(distToPack))
+    if not packPos then step("DROP_PACK_GONE", "hilang"); return false, "pack_gone_after_drop" end
+    step("DROP_SUCCESS", fmtVec(packPos))
 
-    local prevDynamic = State.dynamicSpeedNow
-    State.dynamicSpeedNow = clampScriptSpeed(Settings.slowWalkSpeed or 80)
     local walkT0 = tick()
     local pickedUp = false
     local pickupMethod = "none"
-
+    local slow = Settings.slowWalkSpeed or 80
     while alive and tick() - walkT0 < Settings.dropPickupTimeout do
         local r = getRootPart()
         if not r then break end
@@ -1290,18 +1327,15 @@ local function tryDropPickup(pack)
                 pcall(function()
                     local hum = getHumanoid()
                     if hum then
-                        hum.WalkSpeed = clampScriptSpeed(Settings.slowWalkSpeed or 80)
+                        State.standstill = false
+                        State.dynamicSpeedNow = 0
+                        hum.WalkSpeed = slow
                         hum:Move(diffH.Unit, false)
                     end
                 end)
             end
         end
-
-        if isCarryingPack() then
-            pickedUp = true; pickupMethod = "auto"
-            break
-        end
-
+        if isCarryingPack() then pickedUp = true; pickupMethod = "auto"; break end
         local pickP = findPickupPrompt(pack)
         if pickP and pickP.Enabled then
             local pickPos = getPromptWorldPos(pickP)
@@ -1309,58 +1343,52 @@ local function tryDropPickup(pack)
                 local ok2, m2 = triggerPrompt(pickP, r)
                 if ok2 then
                     task.wait(0.3)
-                    if isCarryingPack() then
-                        pickedUp = true; pickupMethod = "prompt_" .. tostring(m2)
-                        break
-                    end
+                    if isCarryingPack() then pickedUp = true; pickupMethod = "prompt_" .. tostring(m2); break end
                 end
             end
         end
         task.wait(0.1)
     end
-
-    State.dynamicSpeedNow = prevDynamic
-
-    if pickedUp then
-        step("PICKUP_SUCCESS", "metode=" .. pickupMethod)
-        return true, "drop_pickup_ok_" .. pickupMethod
-    end
+    pcall(function()
+        local hum = getHumanoid()
+        if hum then hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end
+    end)
+    if pickedUp then step("PICKUP_SUCCESS", "metode=" .. pickupMethod); return true, "drop_pickup_ok_" .. pickupMethod end
     step("PICKUP_FAIL", "timeout=" .. Settings.dropPickupTimeout)
     return false, "pickup_failed"
 end
 
 -- ============================================================
--- PLACE CURRENT CARRY (FIX finish delay)
+-- PLACE CURRENT CARRY
 -- ============================================================
-local function ensureNearPrompt(prompt, targetY)
-    local root = getRootPart()
-    if not root or not prompt then return end
-    local ppos = getPromptWorldPos(prompt)
-    if not ppos then return end
-    local maxD = prompt.MaxActivationDistance or 10
-    local dist = (root.Position - ppos).Magnitude
-    if dist > (maxD - 1.5) then
-        local dir = (ppos - root.Position)
-        local tpTarget = ppos - dir.Unit * math.max(2, maxD - 2)
-        tpTarget = Vector3.new(tpTarget.X, targetY or tpTarget.Y, tpTarget.Z)
-        setNoclip(false)
-        pcall(function()
-            root.Anchored = false
-            root.CFrame = CFrame.new(tpTarget)
-            root.AssemblyLinearVelocity = Vector3.zero
-        end)
-        task.wait(0.25)
-    end
-end
-
 local function placeCurrentCarry(pack)
+    -- v4.2: coba remote place dulu
+    if Settings.useRemoteFarm then
+        local remotes = scanRemotes()
+        if remotes.place and #remotes.place > 0 then
+            step("REMOTE_PLACE_TRY", "pack=" .. tostring(pack and pack.Name or "nil"))
+            local okRP, rRP = tryRemotePlace(pack)
+            step("REMOTE_PLACE_RESULT", tostring(okRP) .. "|" .. tostring(rRP))
+            if okRP then
+                waitFinishDelay(pack)
+                local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
+                step("DELIVER_RESULT", tostring(rD))
+                if okD then
+                    step("COMPLETE_PLACE", "remote_" .. tostring(rD))
+                    return true, "ok_place_remote_" .. tostring(rD)
+                end
+            end
+            step("REMOTE_PLACE_FALLBACK", "ke movement")
+        end
+    end
+
     local homePos = getHomePos()
     if not homePos then step("PLACE_NO_HOME", "home nil"); return false, "no_home" end
     step("ENTER_BASE_FOR_PLACE", "home=" .. fmtVec(homePos))
     local okB, rB = enterBaseNatural(homePos)
     step("ENTER_BASE", tostring(rB))
     if not okB then
-        local okP, rP = progressiveTeleport(homePos, { stepDist = 50, maxTime = 10, stopDist = 8 })
+        local okP, rP = cframeMoveTo(homePos, { stepDist = 50, maxTime = 12, stopDist = 8, noclip = false })
         step("BASE_TP_FALLBACK", tostring(rP))
         if not okP then return false, "base_fail:" .. tostring(rB) .. "_tp:" .. tostring(rP) end
     end
@@ -1369,17 +1397,24 @@ local function placeCurrentCarry(pack)
     if placePrompt then
         step("PLACE_TRIGGER", placePrompt.Name)
         State.standstill = true
-        ensureNearPrompt(placePrompt, homePos.Y + 3)
+        local ppos = getPromptWorldPos(placePrompt)
+        local maxD = placePrompt.MaxActivationDistance or 10
+        if ppos then
+            local root = getRootPart()
+            if root and (root.Position - ppos).Magnitude > (maxD - 1.5) then
+                local dir = (ppos - root.Position)
+                local target = ppos - dir.Unit * math.max(2, maxD - 2)
+                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { stepDist = 20, maxTime = 3, stopDist = 1, noclip = false })
+            end
+        end
         local fired, method = triggerPrompt(placePrompt, getRootPart())
         step("PLACE_FIRED", tostring(fired) .. "|" .. tostring(method))
-
         local placeT0 = tick()
         local timeout = Settings.placeFinishTimeout or 5.0
         while alive and tick() - placeT0 < timeout do
             local h = getHumanoid()
             if h then pcall(function() h:Move(Vector3.zero, false); h.WalkSpeed = 0 end) end
             if not isCarryingPack() then break end
-            -- kalau masih carry, coba fire ulang sekali di tengah
             if tick() - placeT0 > timeout * 0.5 then
                 pcall(function() triggerPrompt(placePrompt, getRootPart()) end)
             end
@@ -1392,23 +1427,29 @@ local function placeCurrentCarry(pack)
         if pad then
             step("FINISH_PAD_FOUND", pad.Name .. " dist=" .. math.floor(padDist or 0))
             State.standstill = false
-            progressiveTeleport(pad.Position + Vector3.new(0, 3, 0), { stepDist = 30, maxTime = 6, stopDist = 3 })
+            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { stepDist = 30, maxTime = 6, stopDist = 3, noclip = false })
             State.standstill = true
             task.wait(Settings.placeFinishTimeout or 5.0)
             State.standstill = false
         else
-            step("FINISH_PAD_NONE", "tidak ketemu finish pad / place prompt")
+            step("FINISH_PAD_NONE", "tidak ketemu")
         end
     end
 
-    -- FIX: finish delay benar-benar jalan di sini
     waitFinishDelay(pack)
-
     step("VERIFY_DELIVER", "wait 3s")
     local okD, rD = verifyPackDeliveredSafe(pack, 3.0)
     step("DELIVER_RESULT", tostring(rD))
     if not okD then return false, "pack_not_delivered:" .. tostring(rD) end
     step("COMPLETE_PLACE", "deliver=" .. tostring(rD))
+
+    -- v4.2: auto open setelah place
+    if Settings.autoOpen then
+        task.wait(0.5)
+        local okO, rO = tryRemoteOpen()
+        step("AUTO_OPEN", tostring(okO) .. "|" .. tostring(rO))
+    end
+
     return true, "ok_place_" .. tostring(rD)
 end
 
@@ -1436,6 +1477,7 @@ local function computeStandTarget(ppos, bottom, maxDist)
 end
 
 local function performStealFull()
+    -- sudah bawa pack? langsung place
     if isCarryingPack() then
         step("ALREADY_CARRY", "langsung place")
         local pack = nil
@@ -1449,6 +1491,7 @@ local function performStealFull()
         return placeCurrentCarry(pack)
     end
 
+    -- scan packs
     local list, stats = scanPacks(); State.lastStats = stats
     local cand, pickReason = pickBest(list)
     if not cand then
@@ -1456,7 +1499,6 @@ local function performStealFull()
         step("NO_PACK", "list=" .. tostring(#list) .. " reason=" .. tostring(pickReason))
         return false, "no_pack"
     end
-    -- sticky target
     local candPath = cand.obj:GetFullName()
     if State.activeTargetPath ~= candPath then
         State.activeTargetPath = candPath
@@ -1466,10 +1508,58 @@ local function performStealFull()
     step("PICKED", string.format("%s rarity=%s score=%s dist=%d pick=%s mode=%s", tostring(cand.info.unit), tostring(cand.info.rarity), tostring(cand.score), math.floor(cand.dist), tostring(pickReason), tostring(Settings.rarityMode)))
 
     local pack, prompt = cand.obj, cand.prompt
+
+    -- ===== v4.2: SIMPLE FARM - REMOTE STEAL FIRST =====
+    if Settings.useRemoteFarm then
+        local remotes = scanRemotes()
+        if remotes.steal and #remotes.steal > 0 then
+            step("REMOTE_STEAL_TRY", pack.Name .. " remotes=" .. #remotes.steal)
+            local okRS, rRS = tryRemoteSteal(pack)
+            step("REMOTE_STEAL_RESULT", tostring(okRS) .. "|" .. tostring(rRS))
+            if okRS then
+                State.lastCarryMethod = "remote:" .. tostring(rRS)
+                step("CARRY_VERIFY", "true|remote")
+                task.wait(0.3)
+                -- coba remote place langsung
+                local remotes2 = scanRemotes()
+                if remotes2.place and #remotes2.place > 0 then
+                    step("REMOTE_PLACE_TRY", "1-shot")
+                    local okRP, rRP = tryRemotePlace(pack)
+                    step("REMOTE_PLACE_RESULT", tostring(okRP) .. "|" .. tostring(rRP))
+                    if okRP then
+                        waitFinishDelay(pack)
+                        local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
+                        step("DELIVER_RESULT", tostring(rD))
+                        if okD then
+                            if Settings.autoOpen then
+                                task.wait(0.5)
+                                local okO, rO = tryRemoteOpen()
+                                step("AUTO_OPEN", tostring(okO) .. "|" .. tostring(rO))
+                            end
+                            State.activeTargetPath = nil
+                            step("COMPLETE", "remote_1shot")
+                            return true, "remote_stealplace_" .. tostring(rD)
+                        end
+                    end
+                end
+                -- remote steal ok tapi place gagal -> pakai movement place
+                step("REMOTE_PLACE_FALLBACK", "ke movement")
+                local okPlace, rPlace = placeCurrentCarry(pack)
+                State.activeTargetPath = nil
+                if okPlace then return true, "remote_steal_mvplace_" .. tostring(rPlace) end
+                return false, rPlace
+            end
+            step("REMOTE_STEAL_FALLBACK", "ke movement: " .. tostring(rRS))
+        else
+            step("REMOTE_STEAL_SKIP", "no steal remote, pakai movement")
+        end
+    end
+
+    -- ===== FALLBACK: MOVEMENT STEAL (v4.1) =====
     local origPos = getPos(pack); local bottom = getPackBottomPos(pack)
-    local ppos = getPromptWorldPos(prompt) or origPos
+    local ppos = prompt and getPromptWorldPos(prompt) or origPos
     if not ppos or not bottom then step("NO_POS", "pack or prompt position nil"); return false, "no_pos" end
-    local maxDist = prompt.MaxActivationDistance or 10
+    local maxDist = prompt and (prompt.MaxActivationDistance or 10) or 10
     local standTarget = computeStandTarget(ppos, bottom, maxDist)
 
     local root = getRootPart(); if not root then return false, "no_root" end
@@ -1478,89 +1568,66 @@ local function performStealFull()
     if Settings.autoTeleport and distToPack > Settings.approachTpDist + 20 then
         local dirToPack = (standTarget - root.Position).Unit
         local tpPoint = standTarget - dirToPack * Settings.approachTpDist
-        setNoclip(false)
-        local before = root.Position
-        pcall(function()
-            root.Anchored = false
-            root.CFrame = CFrame.new(tpPoint + Vector3.new(0, 5, 0))
-            root.AssemblyLinearVelocity = Vector3.zero
-        end)
-        State.postTpCooldown = tick() + 1.0
-        step("TP_APPROACH", fmtVec(tpPoint) .. " dist=" .. math.floor(Settings.approachTpDist))
-        task.wait(0.35)
-        local after = root.Position
-        local distAfter = (standTarget - after).Magnitude
-        if (after - before).Magnitude < 5 and distAfter > Settings.approachTpDist + 300 then
-            step("TP_APPROACH_REVERTED", "distAfter=" .. math.floor(distAfter))
-            local okP, rP = progressiveTeleport(standTarget, {
-                stepDist = 50,
-                maxTime = math.clamp(distAfter / 1200 + 2, 6, 18),
-                stopDist = math.max(6, Settings.approachTpDist * 0.5),
-            })
-            step("TP_APPROACH_PROGRESSIVE", tostring(rP))
-            if not okP then State.standstill = false; failedUntil[pack] = tick() + 10; State.activeTargetPath = nil; return false, "tp_approach_failed:" .. tostring(rP) end
+        step("TP_APPROACH", fmtVec(tpPoint))
+        local okP, rP = cframeMoveTo(tpPoint + Vector3.new(0, 3, 0), {
+            stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
+            maxTime = math.clamp(distToPack / 1200 + 3, 4, 30), stopDist = 10, noclip = false,
+        })
+        step("TP_APPROACH_RESULT", tostring(rP))
+        if not okP then
+            local okP2, rP2 = progressiveTeleport(standTarget, { stepDist = 50, maxTime = math.clamp(distToPack / 1000 + 3, 5, 25), stopDist = 6 })
+            step("TP_APPROACH_PROGRESSIVE", tostring(rP2))
+            if not okP2 then State.standstill = false; failedUntil[pack] = tick() + 10; State.activeTargetPath = nil; return false, "tp_approach_failed:" .. tostring(rP2) end
         end
     end
 
     if Settings.noclipApproach then
-        step("APPROACH_NOCLIP_RUN", "target=" .. fmtVec(standTarget))
-        local okA, rA, trA = runNoclipTo(standTarget, {
-            speed = clampScriptSpeed(math.max(getRunSpeed(), Settings.noclipSpeed or 600)),
-            maxTime = 12,
+        step("APPROACH_CFRAME", "target=" .. fmtVec(standTarget))
+        local okA, rA, trA = cframeMoveTo(standTarget, {
+            stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
+            maxTime = 20, stopDist = 3, noclip = true,
         })
-        step("APPROACH_RESULT", tostring(rA) .. " travelled=" .. math.floor(trA or 0))
+        step("APPROACH_RESULT", tostring(rA) .. " trav=" .. math.floor(trA or 0))
         if not okA then
-            if Settings.autoTeleport and rA ~= "dead" and rA ~= "no_char" then
-                step("APPROACH_TP_FALLBACK", tostring(rA))
-                local okP, rP = progressiveTeleport(standTarget, { stepDist = 40, maxTime = 6, stopDist = 4 })
-                step("APPROACH_TP_RESULT", tostring(rP))
-                if not okP then
-                    State.standstill = false
-                    failedUntil[pack] = tick() + 12
-                    State.activeTargetPath = nil
-                    return false, "approach_fail:" .. tostring(rA) .. "_tp:" .. tostring(rP)
-                end
-            else
-                State.standstill = false
-                failedUntil[pack] = tick() + 12
-                State.activeTargetPath = nil
-                return false, "approach_fail:" .. tostring(rA)
-            end
+            State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil
+            return false, "approach_fail:" .. tostring(rA)
         end
     else
-        pcall(function() root.CFrame = CFrame.new(standTarget); root.AssemblyLinearVelocity = Vector3.zero end); task.wait(0.3)
+        local okA, rA = cframeMoveTo(standTarget, { stepDist = Settings.moveStepStuds or 60, maxTime = 15, stopDist = 3, noclip = false })
+        if not okA then
+            State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil
+            return false, "approach_fail:" .. tostring(rA)
+        end
     end
 
-    -- koreksi sekali saja kalau di luar jangkauan
+    if not prompt then
+        failedUntil[pack] = tick() + 10; State.standstill = false; State.activeTargetPath = nil
+        step("NO_PROMPT", "tidak ada prompt dan bukan remote farm")
+        return false, "no_prompt_no_remote"
+    end
+
     local distPromptNow = (root.Position - ppos).Magnitude
     if distPromptNow > (maxDist - 1) then
         local dirToP = (ppos - root.Position)
         local targetPos = ppos - dirToP.Unit * math.max(2, maxDist - 2)
         targetPos = Vector3.new(targetPos.X, standTarget.Y, targetPos.Z)
-        setNoclip(false)
-        pcall(function()
-            root.Anchored = false
-            root.CFrame = CFrame.new(targetPos)
-            root.AssemblyLinearVelocity = Vector3.zero
-        end)
-        task.wait(0.25)
+        cframeMoveTo(targetPos, { stepDist = 10, maxTime = 2, stopDist = 1, noclip = false })
     end
 
     State.standstill = true
     local hum = getHumanoid(); if not hum or hum.Health <= 0 then State.standstill = false; return false, "no_char" end
 
     local settleT = 0
-    while alive and settleT < 1.5 do
+    while alive and settleT < 1.2 do
         local st = hum:GetState()
         if st == Enum.HumanoidStateType.Running or st == Enum.HumanoidStateType.Landed or st == Enum.HumanoidStateType.RunningNoPhysics then break end
         task.wait(0.05); settleT = settleT + 0.05
     end
-    step("SETTLED", "state=" .. tostring(hum:GetState()) .. " t=" .. string.format("%.2f", settleT))
+    step("SETTLED", "state=" .. tostring(hum:GetState()))
 
     local promptNow = prompt
     local enabledNow = promptNow and promptNow.Enabled
     local waitStart = tick(); local waitLimit = Settings.standStillTime + 3.0
-    local lastAdjustT = 0
     while alive and tick() - waitStart < waitLimit do
         pcall(function()
             hum.WalkSpeed = 0
@@ -1570,21 +1637,12 @@ local function performStealFull()
         end)
         if not promptNow or not promptNow.Parent then promptNow = getStealPrompt(pack, root.Position) end
         enabledNow = promptNow and promptNow.Enabled or false
-        local curDist = (root.Position - ppos).Magnitude
-        -- FIX: jangan CFrame tiap frame; adjust max 1x per 0.8s dan pakai step kecil
-        if curDist > (maxDist - 1) and tick() - lastAdjustT > 0.8 then
-            local dirToP = (ppos - root.Position)
-            local targetPos = ppos - dirToP.Unit * math.max(2, maxDist - 2)
-            targetPos = Vector3.new(targetPos.X, standTarget.Y, targetPos.Z)
-            pcall(function() root.CFrame = CFrame.new(targetPos); root.AssemblyLinearVelocity = Vector3.zero end)
-            lastAdjustT = tick()
-        end
         if enabledNow and (tick() - waitStart) >= Settings.standStillTime then break end
         task.wait(0.05)
     end
 
-    if not promptNow or not promptNow.Parent then State.standstill = false; failedUntil[pack] = tick() + 8; State.activeTargetPath = nil; step("NO_PROMPT", "gone after wait"); return false, "no_prompt" end
-    if not enabledNow then State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil; step("PROMPT_DISABLED", "still disabled"); return false, "prompt_disabled" end
+    if not promptNow or not promptNow.Parent then State.standstill = false; failedUntil[pack] = tick() + 8; State.activeTargetPath = nil; step("NO_PROMPT", "gone"); return false, "no_prompt" end
+    if not enabledNow then State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil; step("PROMPT_DISABLED", "disabled"); return false, "prompt_disabled" end
     step("PROMPT_ENABLED", "ready")
 
     local holdTime = promptNow.HoldDuration or 1.5
@@ -1612,9 +1670,8 @@ local function performStealFull()
     end
 
     State.standstill = false
-    local homePos = getHomePos(); if not homePos then step("NO_HOME", "cannot escape without home"); return false, "no_home" end
+    local homePos = getHomePos(); if not homePos then step("NO_HOME", "no home"); return false, "no_home" end
 
-    -- DROP-PICKUP TRICK
     if Settings.useDropPickup then
         if Settings.usePortalRoute then
             local portal, pdist = findPortalNear(homePos, Settings.portalSearchRadius)
@@ -1624,49 +1681,33 @@ local function performStealFull()
                 local dirH = Vector3.new(dirToHome.X, 0, dirToHome.Z)
                 local tpTarget = portalPos
                 if dirH.Magnitude > 0.1 then tpTarget = portalPos - dirH.Unit * 15 end
-                step("PORTAL_TP", "portal=" .. portal.Name .. " dist=" .. math.floor(pdist))
-                setNoclip(false)
-                local okTpP, rTpP = progressiveTeleport(tpTarget, { stepDist = 50, maxTime = 10, stopDist = 6 })
-                step("PORTAL_TP_RESULT", tostring(okTpP) .. "|" .. tostring(rTpP))
-                task.wait(0.5)
-            else
-                step("PORTAL_NOT_FOUND", "radius=" .. Settings.portalSearchRadius)
+                step("PORTAL_TP", portal.Name)
+                progressiveTeleport(tpTarget, { stepDist = 50, maxTime = 10, stopDist = 6 })
+                task.wait(0.4)
             end
         end
         local okDP, rDP = tryDropPickup(pack)
         step("DROP_PICKUP_RESULT", tostring(okDP) .. "|" .. tostring(rDP))
-        if not okDP then step("DROP_PICKUP_FALLBACK", "lanjut cara normal") end
     end
 
-    -- ESCAPE
     if Settings.noclipEscape then
         local curPos = root.Position; local toHome = homePos - curPos
         local distHomeNow = toHome.Magnitude
         if distHomeNow <= Settings.runTargetStuds * 0.5 then
-            step("ESCAPE_SKIP", "near home dist=" .. math.floor(distHomeNow))
+            step("ESCAPE_SKIP", "near home")
         else
             local dirHome = distHomeNow > 0.1 and toHome.Unit or Vector3.new(1, 0, 0)
             local escapeTarget = curPos + dirHome * Settings.runTargetStuds
-            step("ESCAPE_NOCLIP_RUN", "studs=" .. tostring(Settings.runTargetStuds))
-            local okE, rE, trE = runNoclipTo(escapeTarget, {
-                speed = clampScriptSpeed(math.max(getRunSpeed(), Settings.noclipSpeed or 600)),
-                maxTime = 8,
-                minTravel = Settings.runTargetStuds * 0.6,
+            cframeMoveTo(escapeTarget, {
+                stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
+                maxTime = 8, stopDist = 4, minTravel = Settings.runTargetStuds * 0.5, noclip = true,
             })
-            step("ESCAPE_RESULT", tostring(rE) .. " travelled=" .. math.floor(trE or 0))
-            if not okE and (trE or 0) < Settings.runTargetStuds * 0.5 then
-                step("ESCAPE_SHORT", "lanjut ke place")
-            end
         end
     end
 
-    -- PLACE + FINISH DELAY
     local okPlace, rPlace = placeCurrentCarry(pack)
-    if okPlace then
-        State.activeTargetPath = nil
-        return true, "ok_" .. tostring(method) .. "_" .. tostring(carryMethod) .. "_" .. tostring(rPlace)
-    end
     State.activeTargetPath = nil
+    if okPlace then return true, "ok_" .. tostring(method) .. "_" .. tostring(carryMethod) .. "_" .. tostring(rPlace) end
     return false, rPlace
 end
 
@@ -1688,20 +1729,13 @@ task.spawn(function()
                 if b == "no_pack" then delay = 2.5 end
                 if b == "carry_no_place_after_base" or b == "carry_no_home" or b == "no_home" then delay = 3.0 end
                 if type(b) == "string" and (string.find(b, "tp_", 1, true) or string.find(b, "approach_fail", 1, true)) then delay = 2.0 end
-                if type(b) == "string" and string.find(b, "pack_not_delivered", 1, true) then delay = 3.0 end
                 task.wait(delay)
             else
                 State.lastReason = "error:" .. tostring(a)
                 task.wait(1.5)
             end
-            -- backoff kalau alasan gagal sama berulang
             local reasonNow = tostring(State.lastReason)
-            if reasonNow == lastFailReason then
-                sameFailCount = sameFailCount + 1
-            else
-                lastFailReason = reasonNow
-                sameFailCount = 1
-            end
+            if reasonNow == lastFailReason then sameFailCount = sameFailCount + 1 else lastFailReason = reasonNow; sameFailCount = 1 end
             if sameFailCount >= 3 then
                 State.lastReason = "backoff:" .. reasonNow
                 task.wait(4.0)
@@ -1718,42 +1752,29 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v4.0 ==")
+    add("== YantoHub Debug v4.2 ==")
     add(string.format("PlaceId %s | mode %s | busy %s | rarity=%s mode=%s unknownOK=%s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.rarityMode), tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
     local own = getOwnPlot(); add("OwnPlot: " .. (own and own:GetFullName() or "nil"))
-    add("Best: " .. tostring(State.lastBestPath) .. " | active: " .. tostring(State.activeTargetPath))
+    add("Best: " .. tostring(State.lastBestPath))
     local home = getHomePos(); add("Home: " .. (home and fmtVec(home) or "nil"))
-    local placeP = findPlacePrompt()
-    add("PlacePrompt: " .. (placeP and placeP:GetFullName() or "nil"))
-    local pad, padD = findFinishPad()
-    add("FinishPad: " .. (pad and (pad.Name .. " dist=" .. math.floor(padD or 0)) or "nil"))
     local root = getRootPart()
     add("Pos: " .. (root and fmtVec(root.Position) or "nil"))
-    add(string.format("Speed: run=%d noclip=%d dyn=%d max=%d gameRaw=%s lastGame=%s lock=%s", getRunSpeed(), Settings.noclipSpeed, State.dynamicSpeedNow, Settings.maxScriptSpeed, tostring(State.nativeSpeedRaw), tostring(State.lastGameWalkSpeed), tostring(Settings.lockSpeed)))
-    add(string.format("OSC: until=%.1f flips=%d", State.oscillationUntil, State.dirFlipCount))
     add(string.format("STEP: %s | detail: %s", tostring(State.lastStep), tostring(State.lastStepDetail)))
     add("lastReason: " .. tostring(State.lastReason))
-    add("TouchedSummary: " .. tostring(State.lastTouchedSummary))
-    add(string.format("Finish: delay=%s placeTimeout=%s placeFinishTimeout=%s lastDelayApplied=%.1f", tostring(Settings.finishDelay), tostring(Settings.placePromptTimeout), tostring(Settings.placeFinishTimeout), State.lastFinishDelayApplied))
-    if root then
-        local portal, pdist = findPortalNear(root.Position, 2000)
-        add("Portal terdekat: " .. (portal and (portal.Name .. " dist=" .. math.floor(pdist)) or "nil"))
-    end
-    local packNow = nil
-    if isCarryingPack() then
-        local char = getCharacter()
-        if char then
-            for _, c in ipairs(collectPacks()) do
-                if isModelWeldedToChar(c.obj, char, getCharPartSet(char)) then packNow = c.obj; break end
-            end
-        end
-    end
-    add("DropPrompt: " .. (packNow and (findDropPrompt(packNow) and findDropPrompt(packNow):GetFullName() or "nil") or "no_pack_carried"))
-    add("PickupPrompt: " .. (packNow and (findPickupPrompt(packNow) and findPickupPrompt(packNow):GetFullName() or "nil") or "no_pack_carried"))
 
-    add(string.format("Settings: noclipApproach=%s noclipEscape=%s autoTP=%s dropPickup=%s portalRoute=%s runStuds=%d approachTp=%d entryTp=%d maxDist=%d slowWalk=%d", tostring(Settings.noclipApproach), tostring(Settings.noclipEscape), tostring(Settings.autoTeleport), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), Settings.runTargetStuds, Settings.approachTpDist, Settings.entryTpDist, Settings.maxDistance, Settings.slowWalkSpeed))
+    -- v4.2: Remote info
+    local rem = scanRemotes(true)
+    add(string.format("-- REMOTES (Simple Farm: %s) --", tostring(Settings.useRemoteFarm)))
+    add(string.format("steal=%d place=%d open=%d sell=%d", #rem.steal, #rem.place, #rem.open, #rem.sell))
+    for i, r in ipairs(rem.steal) do if i > 3 then break end add("  steal[" .. i .. "]: " .. r:GetFullName()) end
+    for i, r in ipairs(rem.place) do if i > 3 then break end add("  place[" .. i .. "]: " .. r:GetFullName()) end
+    for i, r in ipairs(rem.open) do if i > 3 then break end add("  open[" .. i .. "]: " .. r:GetFullName()) end
+    add("lastGoodSteal: " .. tostring(remoteCache.lastGoodSteal and remoteCache.lastGoodSteal:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodStealArgIndex or "-"))
+    add("lastGoodPlace: " .. tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodPlaceArgIndex or "-"))
+
+    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute)))
     local list = scanPacks()
     add("-- Kandidat (maks 8) --")
     for i = 1, math.min(8, #list) do
@@ -1795,10 +1816,7 @@ local function connectFPSForPlayer(p)
     if p == LocalPlayer then return end
     if p.Character and Settings.fpsBoost then applyFPSBoostToChar(p.Character) end
     track(p.CharacterAdded:Connect(function(char)
-        if Settings.fpsBoost then
-            task.wait(1)
-            if Settings.fpsBoost then applyFPSBoostToChar(char) end
-        end
+        if Settings.fpsBoost then task.wait(1); if Settings.fpsBoost then applyFPSBoostToChar(char) end end
     end))
 end
 for _, p in ipairs(Players:GetPlayers()) do connectFPSForPlayer(p) end
@@ -1809,81 +1827,32 @@ track(Players.PlayerAdded:Connect(connectFPSForPlayer))
 -- ============================================================
 local previewLabels = {}
 local previewFrames = {}
-
 local function previewAnchor(pack)
     if pack:IsA("BasePart") then return pack end
     if pack:IsA("Model") then return pack.PrimaryPart or pack:FindFirstChildWhichIsA("BasePart", true) end
     return nil
 end
-
 local function clearPreviews()
     for pack, bg in pairs(previewLabels) do
-        pcall(function()
-            if bg then bg:Destroy() end
-        end)
-        previewLabels[pack] = nil
-        previewFrames[pack] = nil
+        pcall(function() if bg then bg:Destroy() end end)
+        previewLabels[pack] = nil; previewFrames[pack] = nil
     end
 end
-
 local function updatePreviewLabel(pack, info)
-    local anchor = previewAnchor(pack)
-    if not anchor then return end
-    local bg = previewLabels[pack]
-    local frame = previewFrames[pack]
+    local anchor = previewAnchor(pack); if not anchor then return end
+    local bg = previewLabels[pack]; local frame = previewFrames[pack]
     if not bg or not bg.Parent then
-        bg = Instance.new("BillboardGui")
-        bg.Name = "YantoPreview"
-        bg.Size = UDim2.new(0, 180, 0, 55)
-        bg.StudsOffset = Vector3.new(0, 3, 0)
-        bg.AlwaysOnTop = true
-        bg.Adornee = anchor
-        bg.Parent = anchor
-
-        frame = mk("Frame", {
-            Size = UDim2.new(1, 0, 1, 0),
-            BackgroundColor3 = Theme.Card,
-            BackgroundTransparency = 0.15
-        }, bg)
-        corner(frame, 6)
-        stroke(frame, Theme.Outline, 0.3, 1)
-
-        mk("TextLabel", {
-            Name = "Unit",
-            Size = UDim2.new(1, -8, 0, 18),
-            Position = UDim2.new(0, 4, 0, 2),
-            BackgroundTransparency = 1,
-            TextColor3 = Theme.Text,
-            TextScaled = true,
-            Text = info.unit or "?"
-        }, frame)
-
-        mk("TextLabel", {
-            Name = "Rarity",
-            Size = UDim2.new(1, -8, 0, 16),
-            Position = UDim2.new(0, 4, 0, 20),
-            BackgroundTransparency = 1,
-            TextColor3 = Theme.Accent,
-            TextScaled = true,
-            Text = "Rarity: " .. (info.rarity or "?")
-        }, frame)
-
-        mk("TextLabel", {
-            Name = "Money",
-            Size = UDim2.new(1, -8, 0, 16),
-            Position = UDim2.new(0, 4, 0, 36),
-            BackgroundTransparency = 1,
-            TextColor3 = Theme.Ok,
-            TextScaled = true,
-            Text = tostring(info.income or "?")
-        }, frame)
-
-        previewLabels[pack] = bg
-        previewFrames[pack] = frame
+        bg = Instance.new("BillboardGui"); bg.Name = "YantoPreview"
+        bg.Size = UDim2.new(0, 180, 0, 55); bg.StudsOffset = Vector3.new(0, 3, 0)
+        bg.AlwaysOnTop = true; bg.Adornee = anchor; bg.Parent = anchor
+        frame = mk("Frame", { Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Theme.Card, BackgroundTransparency = 0.15 }, bg)
+        corner(frame, 6); stroke(frame, Theme.Outline, 0.3, 1)
+        mk("TextLabel", { Name = "Unit", Size = UDim2.new(1, -8, 0, 18), Position = UDim2.new(0, 4, 0, 2), BackgroundTransparency = 1, TextColor3 = Theme.Text, TextScaled = true, Text = info.unit or "?" }, frame)
+        mk("TextLabel", { Name = "Rarity", Size = UDim2.new(1, -8, 0, 16), Position = UDim2.new(0, 4, 0, 20), BackgroundTransparency = 1, TextColor3 = Theme.Accent, TextScaled = true, Text = "Rarity: " .. (info.rarity or "?") }, frame)
+        mk("TextLabel", { Name = "Money", Size = UDim2.new(1, -8, 0, 16), Position = UDim2.new(0, 4, 0, 36), BackgroundTransparency = 1, TextColor3 = Theme.Ok, TextScaled = true, Text = tostring(info.income or "?") }, frame)
+        previewLabels[pack] = bg; previewFrames[pack] = frame
     else
-        local unitLabel = frame:FindFirstChild("Unit")
-        local rarityLabel = frame:FindFirstChild("Rarity")
-        local moneyLabel = frame:FindFirstChild("Money")
+        local unitLabel = frame:FindFirstChild("Unit"); local rarityLabel = frame:FindFirstChild("Rarity"); local moneyLabel = frame:FindFirstChild("Money")
         if unitLabel then unitLabel.Text = info.unit or "?" end
         if rarityLabel then rarityLabel.Text = "Rarity: " .. (info.rarity or "?") end
         if moneyLabel then moneyLabel.Text = tostring(info.income or "?") end
@@ -1896,8 +1865,7 @@ task.spawn(function()
         for pack, bg in pairs(previewLabels) do
             if not pack or not pack.Parent then
                 pcall(function() bg:Destroy() end)
-                previewLabels[pack] = nil
-                previewFrames[pack] = nil
+                previewLabels[pack] = nil; previewFrames[pack] = nil
             end
         end
         if Settings.previewPack and not skipPreview then
@@ -1920,9 +1888,7 @@ task.spawn(function()
                     end
                 end
             end
-        elseif skipPreview and next(previewLabels) then
-            clearPreviews()
-        end
+        elseif skipPreview and next(previewLabels) then clearPreviews() end
         task.wait(Settings.fpsBoost and 3.0 or 1.5)
     end
 end)
@@ -1949,7 +1915,7 @@ do
     corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
     local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
     corner(titleBar, 10); drag(titleBar, win)
-    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.0", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.2", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
     track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
@@ -1980,7 +1946,6 @@ do
         track(btn.MouseButton1Click:Connect(function() task.spawn(onClick) end))
     end
 
-    -- rarity selector + mode
     do
         local cy = nextY(42)
         local frame = mk("Frame", { Size = UDim2.new(1, 0, 0, 42), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Tile, ZIndex = 7 }, body)
@@ -1988,22 +1953,23 @@ do
         mk("TextLabel", { Size = UDim2.new(0, 95, 1, 0), Position = UDim2.new(0, 8, 0, 0), BackgroundTransparency = 1, Text = "Filter", TextColor3 = Theme.Muted, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 8 }, frame)
         local left = mk("TextButton", { Size = UDim2.new(0, 28, 0, 26), Position = UDim2.new(0, 100, 0.5, -13), BackgroundColor3 = Theme.Input, Text = "<", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
         corner(left, 5)
-        local valLbl = mk("TextLabel", { Size = UDim2.new(1, -206, 1, 0), Position = UDim2.new(0, 132, 0, 0), BackgroundTransparency = 1, Text = Settings.stealMin, TextColor3 = Theme.Accent, TextScaled = true, ZIndex = 8 }, frame)
+        local valLbl = mk("TextLabel", { Size = UDim2.new(1, -206, 1, 0), Position = UDim2.new(0, 132, 0, 0), BackgroundTransparency = 1, Text = Settings.stealMin .. " [" .. string.upper(Settings.rarityMode) .. "]", TextColor3 = Theme.Accent, TextScaled = true, ZIndex = 8 }, frame)
         local right = mk("TextButton", { Size = UDim2.new(0, 28, 0, 26), Position = UDim2.new(1, -32, 0.5, -13), BackgroundColor3 = Theme.Input, Text = ">", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
         corner(right, 5)
         local function updateRarity(dir)
             local idx = getRarityScore(Settings.stealMin); if idx > #RARITY_ORDER then idx = 1 end
             idx = idx + dir; if idx < 1 then idx = #RARITY_ORDER end; if idx > #RARITY_ORDER then idx = 1 end
-            Settings.stealMin = RARITY_ORDER[idx]; valLbl.Text = Settings.stealMin .. " [" .. string.upper(Settings.rarityMode) .. "]"
+            Settings.stealMin = RARITY_ORDER[idx]
+            valLbl.Text = Settings.stealMin .. " [" .. string.upper(Settings.rarityMode) .. "]"
         end
         track(left.MouseButton1Click:Connect(function() updateRarity(-1) end))
         track(right.MouseButton1Click:Connect(function() updateRarity(1) end))
-        local modeBtn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 26), Position = UDim2.new(0, 0, 0, 44), BackgroundColor3 = Theme.Input, Text = "Rarity Mode: " .. string.upper(Settings.rarityMode) .. " (klik ganti)", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 7 }, body)
+        local modeBtn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 26), Position = UDim2.new(0, 0, 0, cy + 42 + 4), BackgroundColor3 = Theme.Input, Text = "Rarity Mode: " .. string.upper(Settings.rarityMode) .. " (klik ganti)", TextColor3 = Theme.Text, TextScaled = true, ZIndex = 7 }, body)
         corner(modeBtn, 5)
-        y = y + 26 + 6
+        y = y + 26 + 4
         track(modeBtn.MouseButton1Click:Connect(function()
-            local modes = {"exact","max","min"}
-            local cur = Settings.rarityMode or "exact"
+            local modes = {"min","exact","max"}
+            local cur = Settings.rarityMode or "min"
             local nextMode = modes[1]
             for i, m in ipairs(modes) do if m == cur then nextMode = modes[(i % #modes) + 1]; break end end
             Settings.rarityMode = nextMode
@@ -2012,6 +1978,9 @@ do
         end))
     end
 
+    -- v4.2 NEW: Simple Farm + Auto Open toggle di atas
+    addToggle("Simple Farm (Remote) [BARU]", "useRemoteFarm")
+    addToggle("Auto Open setelah place", "autoOpen")
     addToggle("Auto Steal", "autoSteal", function() State.lastReason = Settings.autoSteal and "started" or "stopped" end)
     addToggle("Noclip Approach (ke pack)", "noclipApproach")
     addToggle("Noclip Escape (60 stud)", "noclipEscape")
@@ -2044,7 +2013,6 @@ do
         if h then enterBaseNatural(h); State.lastReason = "manual_home" end
     end)
 
-    -- speed presets
     do
         local cy = nextY(36)
         local frame = mk("Frame", { Size = UDim2.new(1, 0, 0, 36), Position = UDim2.new(0, 0, 0, cy), BackgroundTransparency = 1, ZIndex = 7 }, body)
@@ -2052,11 +2020,10 @@ do
         for i, p in ipairs(presets) do
             local b = mk("TextButton", { Size = UDim2.new(0.24, 0, 1, 0), Position = UDim2.new((i - 1) * 0.253, 0, 0, 0), BackgroundColor3 = Theme.Input, Text = "Spd " .. p[1], TextColor3 = Theme.Text, TextScaled = true, ZIndex = 8 }, frame)
             corner(b, 5)
-            track(b.MouseButton1Click:Connect(function() Settings.walkSpeed = p[2]; Settings.maxScriptSpeed = math.max(800, p[2]); applySpeedForce() end))
+            track(b.MouseButton1Click:Connect(function() Settings.walkSpeed = p[2]; applySpeedForce() end))
         end
     end
 
-    -- debug box
     do
         local cy = nextY(150)
         local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 145), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = false, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
@@ -2066,7 +2033,7 @@ do
                 if dbgBox and dbgBox.Parent then
                     local r = getRootPart()
                     local posTxt = r and fmtVec(r.Position) or "-"
-                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n pos: %s\n speed: dyn=%d max=%d osc=%.1f\n rarity: %s [%s]\n finishDelay: %s last=%.1f\n touched: %s", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), posTxt, State.dynamicSpeedNow, Settings.maxScriptSpeed, State.oscillationUntil, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "exact"), tostring(Settings.finishDelay), State.lastFinishDelayApplied, tostring(State.lastTouchedSummary))
+                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n remote: farm=%s lastGood=%s\n pos: %s\n rarity: %s [%s]\n finishDelay: %s last=%.1f", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(Settings.useRemoteFarm), tostring(remoteCache.lastGoodSteal and remoteCache.lastGoodSteal.Name or "-"), posTxt, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "min"), tostring(Settings.finishDelay), State.lastFinishDelayApplied)
                 end
                 task.wait(0.4)
             end
@@ -2082,7 +2049,7 @@ do
             local mode = Settings.autoFarm and "FARM" or (Settings.autoSteal and "STEAL" or "IDLE")
             State.mode = mode
             local carry = isCarryingPack()
-            statusLbl.Text = string.format("%s | %s | C:%s | %s[%s]", mode, tostring(State.lastStep or "-"), carry and "Y" or "N", tostring(Settings.stealMin), string.upper(Settings.rarityMode or "exact"))
+            statusLbl.Text = string.format("%s | %s | C:%s | R:%s", mode, tostring(State.lastStep or "-"), carry and "Y" or "N", Settings.useRemoteFarm and "ON" or "OFF")
             task.wait(0.3)
         end
     end)
@@ -2092,21 +2059,16 @@ do
         alive = false
         for i = #connections, 1, -1 do
             local connection = connections[i]
-            if connection then
-                pcall(function() connection:Disconnect() end)
-            end
+            if connection then pcall(function() connection:Disconnect() end) end
             connections[i] = nil
         end
         pcall(clearPreviews)
         pcall(restoreFPSBoost)
-        if gui then
-            pcall(function() gui:Destroy() end)
-            gui = nil
-        end
+        if gui then pcall(function() gui:Destroy() end); gui = nil end
         State.busy = false
         State.standstill = false
         State.noclipActive = false
     end
 end
 
-print("[YantoHub] v4.0 loaded (Delta Compatible).")
+print("[YantoHub] v4.2 loaded (Simple Farm Remote Mode).")
