@@ -1,10 +1,10 @@
---[[ YantoHub v4.5 - Delta Compatible
-- FIX v4.5: buildArgPatterns -> pola tabel {Position=V3, PackId="uuid"} sesuai hasil SPY (PlaceOwned)
-- FIX v4.5: getPackIdFromAttrs -> prioritas exact-match + validasi UUID, anti salah tangkap "Grid"
-- FIX v4.5: fireRemote -> timeout 3s (anti hang InvokeServer) + baca respons server
-- FIX v4.5: tryRemotePlace -> sukses instan kalau server balas truthy (server_reply)
-- FIX v4.5: drag() -> koneksi tidak menumpuk lagi
-- Semua v4.4 tetap: stepper adaptive, filter Remotes.Packs, debug list, snap, dll
+--[[ YantoHub v4.7 - Delta Compatible
+- v4.5: pola argumen spy-based {Position=V3, PackId="uuid"}, UUID detection, fireRemote timeout, drag fix
+- v4.6: ANTI-KICK 267 -> tidak pernah kirim Instance/Player ke remote; CarryAction = remote steal;
+        OpenOwned saja yang di-fire untuk open; stepper default lebih manusiawi
+- v4.7: ADAPTIVE SPEED PLANNER -> speed dihitung dari jarak misi + ancaman penjaga + profil rarity/zona;
+        misi dibatalkan (GUARD_RISK) kalau butuh speed di atas batas aman
+- v4.7b: FIX speed benar-benar skala jarak (distRefNear/distRefFar) + lantai speed per rarity
 ]]
 
 local Players = game:GetService("Players")
@@ -21,7 +21,7 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v4.5 (Spy-Based Remote Patterns)...")
+print("[YantoHub] Loading v4.7 (Adaptive Speed + Anti-Kick)...")
 
 -- ============================================================
 -- SETTINGS & STATE
@@ -45,15 +45,30 @@ local Settings = {
     portalSearchRadius = 600,
     slowWalkSpeed = 80,
     dropPickupTimeout = 8.0,
-    stepperSpeed = 2500,
-    stepperMaxStep = 250,
-    stepperInterval = 0.03,
+    -- v4.6: stepper default lebih manusiawi (fallback kalau adaptive OFF)
+    stepperSpeed = 600,
+    stepperMaxStep = 60,
+    stepperInterval = 0.05,
     useRemoteFarm = true,
     autoOpen = false,
-    remoteFireCooldown = 0.25,
+    remoteFireCooldown = 0.6,
     remoteStealMaxTime = 9.0,
     remotePlaceMaxTime = 8.0,
-    remoteInvokeTimeout = 3.0, -- NEW v4.5
+    remoteInvokeTimeout = 3.0,
+    allowInstanceArgs = false, -- v4.6: OFF = jangan kirim Instance/Player ke remote (anti kick 267)
+    -- v4.7: Adaptive Speed Planner
+    adaptiveSpeed = true,
+    maxSafeSpeed = 320,      -- batas atas absolut studs/s
+    minNaturalSpeed = 48,    -- batas bawah (jalan santai)
+    cruiseSpeed = 120,       -- jelajah default
+    guardAwareRadius = 250,  -- radius waspada penjaga
+    guardSafetyMargin = 0.7, -- faktor aman waktu intercept
+    speedHeadroom = 1.15,    -- cadangan di atas kebutuhan minimum
+    escapeBaseSpeed = 140,
+    escapeMultiplier = 1.25, -- kabur = 1.25x speed penjaga
+    -- v4.7b: referensi jarak untuk skala speed
+    distRefNear = 300,
+    distRefFar = 3000,
 }
 
 local State = {
@@ -67,7 +82,7 @@ local State = {
     activeTargetPath = nil, activeTargetUntil = 0,
     lastFinishDelayApplied = 0,
     lastRemoteFireAt = 0,
-    lastServerReply = "-", -- NEW v4.5
+    lastServerReply = "-",
 }
 
 local function step(name, detail)
@@ -93,9 +108,11 @@ local PICKUP_WORDS = {"pickup","pick up","ambil","grab","collect","raise","angka
 local PORTAL_WORDS = {"portal","teleport","gate","finish","exit","return","lobby","base","home"}
 local FINISH_PAD_WORDS = {"finish","place","deliver","submit","sell","hatch","store","simpan","taruh","complete","selesai","zone","pad"}
 
-local STEAL_REMOTE_HINTS = {"steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
+-- v4.6: "carryaction"/"carry" ditambah -> CarryAction terdeteksi sebagai remote steal
+local STEAL_REMOTE_HINTS = {"carryaction","carry","steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
 local PLACE_REMOTE_HINTS = {"place","drop","deliver","store","taruh","simpan","submit","finish","complete","putpack","placepack","deliverpack"}
 local OPEN_REMOTE_HINTS = {"open","hatch","unbox","buka","reveal","openpack"}
+local OPEN_REMOTE_EXCLUDE = {"opened"} -- v4.6: "Opened" itu event notifikasi, bukan perintah
 local SELL_REMOTE_HINTS = {"sell","jual","convert","sellall","sellunit"}
 
 -- ============================================================
@@ -121,7 +138,7 @@ local function stroke(o, color, tr, thick)
     return mk("UIStroke", { ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Color = color or Theme.Outline, Transparency = tr or 0.35, Thickness = thick or 1 }, o)
 end
 
--- ★ FIX v4.5: drag tanpa koneksi menumpuk
+-- drag v4.5: koneksi dibuat sekali, tidak menumpuk
 local function drag(handle, target)
     local dragging, startIn, startPos = false, nil, nil
     track(handle.InputBegan:Connect(function(i)
@@ -556,7 +573,7 @@ local function findFinishPad()
     end
     return best, bestD
 end
- -- ============================================================
+-- ============================================================
 -- CARRY DETECTION
 -- ============================================================
 local function attrsCarry(inst)
@@ -824,7 +841,7 @@ local function pickBest(list)
 end
 
 -- ============================================================
--- SIMPLE FARM REMOTE SCANNER & FIRER (v4.5 SPY-BASED)
+-- SIMPLE FARM REMOTE SCANNER & FIRER (v4.6 ANTI-KICK)
 -- ============================================================
 local remoteCache = {
     steal = {}, place = {}, open = {}, sell = {},
@@ -844,7 +861,13 @@ local function classifyRemoteName(name)
         if string.find(l, w, 1, true) then return "place" end
     end
     for _, w in ipairs(OPEN_REMOTE_HINTS) do
-        if string.find(l, w, 1, true) then return "open" end
+        if string.find(l, w, 1, true) then
+            local excluded = false
+            for _, ex in ipairs(OPEN_REMOTE_EXCLUDE) do
+                if l == ex then excluded = true; break end
+            end
+            if not excluded then return "open" end
+        end
     end
     for _, w in ipairs(SELL_REMOTE_HINTS) do
         if string.find(l, w, 1, true) then return "sell" end
@@ -885,7 +908,7 @@ local function scanRemotes(force)
     return remoteCache
 end
 
--- ★ FIX v4.5: deteksi PackId dengan prioritas exact + validasi UUID
+-- deteksi PackId: prioritas exact + UUID (v4.5)
 local UUID_PATTERN = "^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"
 local BAD_ID_WORDS = {"grid", "position", "size", "width", "height", "color", "team", "video", "avoid"}
 
@@ -895,7 +918,6 @@ end
 
 local function getPackIdFromAttrs(pack)
     if not pack then return nil end
-    -- PRIORITAS 1: attribute persis bernama PackId/Id/UUID
     for k, v in pairs(pack:GetAttributes()) do
         local l = string.lower(k)
         if (l == "packid" or l == "id" or l == "uuid" or l == "packuuid" or l == "packuid")
@@ -903,11 +925,9 @@ local function getPackIdFromAttrs(pack)
             return v
         end
     end
-    -- PRIORITAS 2: attribute string berformat UUID (format asli dari spy)
     for k, v in pairs(pack:GetAttributes()) do
         if isUuid(v) then return v end
     end
-    -- PRIORITAS 3: attribute mengandung "id" tapi bukan kata menyesatkan
     for k, v in pairs(pack:GetAttributes()) do
         local l = string.lower(k)
         local bad = false
@@ -919,7 +939,6 @@ local function getPackIdFromAttrs(pack)
             return v
         end
     end
-    -- PRIORITAS 4: ValueBase children
     for _, c in ipairs(pack:GetChildren()) do
         if c:IsA("ValueBase") then
             local l = string.lower(c.Name)
@@ -932,8 +951,7 @@ local function getPackIdFromAttrs(pack)
     return nil
 end
 
--- ★ FIX v4.5: pola argumen berdasarkan hasil SPY
--- Spy menangkap: PlaceOwned [InvokeServer] -> #1={Position=V3(...), PackId="uuid"}
+-- pola argumen spy-based + legacy AMAN (v4.6: tanpa Instance/Player)
 local function buildArgPatterns(pack)
     local patterns = {}
     local function add(args)
@@ -944,7 +962,6 @@ local function buildArgPatterns(pack)
 
     local pid = getPackIdFromAttrs(pack)
 
-    -- ★ POLA UTAMA (sesuai log spy): satu tabel {Position=Vector3, PackId=string}
     if pack and pid then
         local homePos = getHomePos()
         local root = getRootPart()
@@ -952,34 +969,36 @@ local function buildArgPatterns(pack)
         local placePos = homePos or (root and root.Position) or packPos
 
         if placePos then
-            add({ { Position = placePos, PackId = pid } })  -- persis spy
-            add({ { Position = placePos, PackID = pid } })  -- variasi kapitalisasi
-            add({ { position = placePos, packId = pid } })  -- variasi lowercase
-            add({ pid, placePos })                          -- 2 arg terpisah
-            add({ placePos, pid })                          -- urutan terbalik
+            add({ { Position = placePos, PackId = pid } })
+            add({ { Position = placePos, PackID = pid } })
+            add({ { position = placePos, packId = pid } })
+            add({ pid, placePos })
+            add({ placePos, pid })
         end
         if packPos and placePos and (packPos - placePos).Magnitude > 5 then
-            add({ { Position = packPos, PackId = pid } })   -- pakai posisi pack
+            add({ { Position = packPos, PackId = pid } })
         end
         if root then
-            add({ { Position = root.Position, PackId = pid } }) -- posisi karakter
+            add({ { Position = root.Position, PackId = pid } })
         end
     end
 
-    -- pola legacy sebagai fallback (remote lain mungkin pakai format beda)
+    -- legacy AMAN: hanya string/number (anti kick 267)
     if pack then
-        add({ pack })
         add({ pack.Name })
         if pid then add({ pid }) end
-        add({ pack, pid })
         add({ pack:GetFullName() })
-        add({ pack, LocalPlayer })
-        add({ LocalPlayer })
+        if Settings.allowInstanceArgs then
+            add({ pack })
+            add({ pack, pid })
+            add({ pack, LocalPlayer })
+            add({ LocalPlayer })
+        end
     end
     return patterns
 end
 
--- ★ FIX v4.5: fireRemote dengan timeout (anti hang) + kembalikan respons server
+-- fireRemote dengan timeout + baca respons (v4.5)
 local function fireRemote(remote, args, timeout)
     if not remote or not remote.Parent then return false, "remote_gone" end
 
@@ -988,7 +1007,6 @@ local function fireRemote(remote, args, timeout)
         return ok, err
     end
 
-    -- RemoteFunction: InvokeServer bisa HANG kalau server tidak pernah balas
     local done, okCall, result = false, false, nil
     local thread = task.spawn(function()
         local s, r = pcall(function() return remote:InvokeServer(unpack(args)) end)
@@ -1009,7 +1027,7 @@ local function fireRemote(remote, args, timeout)
 end
 
 local function waitRemoteCooldown()
-    local cd = Settings.remoteFireCooldown or 0.25
+    local cd = Settings.remoteFireCooldown or 0.6
     local t0 = tick()
     while alive and (tick() - State.lastRemoteFireAt) < cd do
         if tick() - t0 > 1.0 then break end
@@ -1070,14 +1088,13 @@ local function verifyRemotePlaceDone(pack, wasCarrying)
     return false, "still_carry"
 end
 
--- ★ FIX v4.5: cek respons server sebagai sinyal sukses instan
 local function tryRemotePlace(pack)
     local remotes = scanRemotes()
     if not remotes.place or #remotes.place == 0 then
         return false, "no_pack_place_remote"
     end
     local wasCarrying = isCarryingPack()
-    local patterns = pack and buildArgPatterns(pack) or { {}, {LocalPlayer} }
+    local patterns = pack and buildArgPatterns(pack) or { {} }
     local maxTime = Settings.remotePlaceMaxTime or 8.0
     local startT = tick()
     local tried = 0
@@ -1105,7 +1122,6 @@ local function tryRemotePlace(pack)
                     State.lastServerReply = tostring(srvReply)
                 end
 
-                -- ★ SUKSES INSTAN: server balas truthy -> tidak perlu tunggu verify
                 if okFire and srvReply ~= nil and srvReply ~= false and srvReply ~= "invoke_timeout" then
                     remoteCache.lastGoodPlace = remote
                     remoteCache.lastGoodPlaceArgIndex = idx
@@ -1129,16 +1145,186 @@ local function tryRemotePlace(pack)
     return false, "remote_place_no_effect tried=" .. tried .. replyTxt
 end
 
+-- v4.6: hanya RemoteFunction (OpenOwned). Open/Opened = broadcast, jangan di-fire.
 local function tryRemoteOpen()
     local remotes = scanRemotes()
     if not remotes.open or #remotes.open == 0 then return false, "no_pack_open_remote" end
     local okAny = false
     for _, remote in ipairs(remotes.open) do
-        waitRemoteCooldown()
-        local ok = fireRemote(remote, {}, 3.0)
-        if ok then okAny = true end
+        if remote:IsA("RemoteFunction") then
+            waitRemoteCooldown()
+            local ok = fireRemote(remote, {}, 3.0)
+            if ok then okAny = true end
+        end
     end
     return okAny, okAny and "opened" or "open_failed"
+end
+
+-- ============================================================
+-- GUARD SCANNER + ADAPTIVE SPEED PLANNER (v4.7 / v4.7b)
+-- Speed dihitung dari jarak misi + ancaman penjaga + profil
+-- rarity & zona. Misi DIBATALKAN kalau butuh speed > batas aman.
+-- ============================================================
+local GUARD_WORDS = {"guard","penjaga","police","polisi","security","cop","patrol","watch","npc"}
+
+local GuardState = {
+    entries = {}, byModel = {}, lastScan = 0, nearest = nil,
+}
+
+local function scanGuards(force)
+    local now = tick()
+    if not force and now - GuardState.lastScan < 0.4 then return GuardState end
+    GuardState.lastScan = now
+    local root = getRootPart()
+    if not root then return GuardState end
+
+    local found = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Humanoid") and d.Health > 0 and d.Parent then
+            local model = d.Parent
+            if not Players:GetPlayerFromCharacter(model) then
+                local nm = string.lower(model.Name)
+                local hit = false
+                for _, w in ipairs(GUARD_WORDS) do
+                    if string.find(nm, w, 1, true) then hit = true; break end
+                end
+                if not hit then
+                    local okMT, mt = pcall(function() return d.MoveTarget end)
+                    if okMT and mt and (mt.Position - root.Position).Magnitude < 80 then hit = true end
+                end
+                if hit then
+                    local hr = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChildWhichIsA("BasePart", true)
+                    if hr then
+                        local dist = (hr.Position - root.Position).Magnitude
+                        if dist < 400 then
+                            local prev = GuardState.byModel[model]
+                            local speed = 0
+                            if prev and prev.t and (now - prev.t) > 0.05 then
+                                speed = (hr.Position - prev.pos).Magnitude / (now - prev.t)
+                            end
+                            local chasing = (prev and prev.dist and dist < prev.dist - 0.5) or false
+                            GuardState.byModel[model] = { pos = hr.Position, t = now, dist = dist }
+                            found[#found + 1] = { model = model, dist = dist, speed = speed, chasing = chasing }
+                        else
+                            GuardState.byModel[model] = nil
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local best = nil
+    for _, g in ipairs(found) do
+        if not best or g.dist < best.dist then best = g end
+    end
+    GuardState.nearest = best
+    GuardState.entries = found
+    return GuardState
+end
+
+-- Profil per rarity: capMul = porsi batas aman, urgency = pengali waktu,
+-- floor = speed minimum (barang mahal tidak boleh dibawa santai)
+local RARITY_SPEED_PROFILE = {
+    primordial = {capMul=1.00, urgency=0.75, floor=0.85},
+    eternal    = {capMul=0.97, urgency=0.78, floor=0.80},
+    omniversal = {capMul=0.94, urgency=0.80, floor=0.75},
+    immortal   = {capMul=0.90, urgency=0.85, floor=0.70},
+    divine     = {capMul=0.86, urgency=0.90, floor=0.60},
+    cosmic     = {capMul=0.82, urgency=0.95, floor=0.50},
+    mythical   = {capMul=0.78, urgency=1.00, floor=0.40},
+    legendary  = {capMul=0.72, urgency=1.05, floor=0.30},
+    epic       = {capMul=0.66, urgency=1.10, floor=0.20},
+    rare       = {capMul=0.60, urgency=1.15, floor=0.10},
+    uncommon   = {capMul=0.55, urgency=1.20, floor=0.00},
+    common     = {capMul=0.50, urgency=1.25, floor=0.00},
+    exclusive  = {capMul=0.85, urgency=0.90, floor=0.50},
+    default    = {capMul=0.70, urgency=1.00, floor=0.15},
+}
+
+-- Profil per zona: dekat base = santai, jauh = boleh lebih cepat
+local function zoneProfile(distFromHome)
+    if distFromHome < 250 then  return { capMul = 0.55 } end
+    if distFromHome < 1200 then return { capMul = 0.80 } end
+    return { capMul = 1.00 }
+end
+
+local function planMissionSpeed(targetPos, rarity)
+    if not Settings.adaptiveSpeed then
+        return { ok=true, speed=Settings.stepperSpeed, maxStep=Settings.stepperMaxStep,
+                 cap=Settings.stepperSpeed, need=0, guardDist=math.huge, guardSpeed=0,
+                 distFactor=1, cruise=Settings.stepperSpeed }
+    end
+    local root = getRootPart()
+    if not root or not targetPos then return nil end
+
+    local home = getHomePos() or root.Position
+    local distToTarget = (targetPos - root.Position).Magnitude
+    local distTargetToHome = (targetPos - home).Magnitude
+    local missionDist = distToTarget + distTargetToHome
+
+    local g = scanGuards()
+    local guard = g.nearest
+
+    local rp = RARITY_SPEED_PROFILE[string.lower(tostring(rarity or ""))] or RARITY_SPEED_PROFILE.default
+    local zp = zoneProfile(distToTarget)
+
+    local cap = (Settings.maxSafeSpeed or 320) * rp.capMul * zp.capMul
+    cap = math.clamp(cap, Settings.minNaturalSpeed or 48, Settings.maxSafeSpeed or 320)
+
+    local guardDist = guard and guard.dist or math.huge
+    local guardSpeed = guard and guard.speed or 0
+
+    -- ★ v4.7b: speed SKALA DENGAN JARAK (dekat=santai, jauh=kenceng)
+    local near = Settings.distRefNear or 300
+    local far  = Settings.distRefFar or 3000
+    local distFactor = math.clamp((missionDist - near) / math.max(far - near, 1), 0, 1)
+
+    local minNat = Settings.minNaturalSpeed or 48
+    local cruiseForDist = minNat + (cap - minNat) * distFactor
+    cruiseForDist = math.max(cruiseForDist, cap * (rp.floor or 0))
+
+    local timeBudget = missionDist / math.max(cruiseForDist, 1)
+
+    -- penjaga mengancam? perketat waktu (boleh ngebut, tetap <= cap)
+    if guard and guardDist < (Settings.guardAwareRadius or 250) then
+        local gSpeed = math.max(guardSpeed, 16)
+        local tIntercept = guardDist / gSpeed
+        timeBudget = math.min(timeBudget, tIntercept * (Settings.guardSafetyMargin or 0.7))
+    end
+
+    timeBudget = timeBudget * rp.urgency
+    local minNeeded = missionDist / math.max(timeBudget, 0.5)
+
+    -- ★ KUNCI ANTI-ABNORMAL: butuh speed > cap? BATALKAN misi.
+    if minNeeded > cap then
+        return { ok=false, reason="guard_risk", need=minNeeded, cap=cap,
+                 guardDist=guardDist, guardSpeed=guardSpeed, missionDist=missionDist,
+                 distFactor=distFactor, cruise=cruiseForDist }
+    end
+
+    local speed = math.clamp(minNeeded * (Settings.speedHeadroom or 1.15),
+                             Settings.minNaturalSpeed or 48, cap)
+    speed = speed * (1 + math.random(-6, 6) / 100) -- jitter ±6% biar tidak konstan seperti bot
+
+    local maxStep = math.clamp(speed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+
+    return { ok=true, speed=speed, maxStep=maxStep, cap=cap, need=minNeeded,
+             guardDist=guardDist, guardSpeed=guardSpeed, missionDist=missionDist,
+             timeBudget=timeBudget, distFactor=distFactor, cruise=cruiseForDist }
+end
+
+-- Speed kabur: cukup 1.25x speed penjaga yang mengejar (tidak lebih)
+local function planEscapeSpeed()
+    if not Settings.adaptiveSpeed then return Settings.stepperSpeed end
+    local g = scanGuards()
+    local guard = g.nearest
+    local base = Settings.escapeBaseSpeed or 140
+    if guard and guard.dist < 200 and guard.chasing then
+        local need = math.max(guard.speed, 16) * (Settings.escapeMultiplier or 1.25)
+        return math.clamp(need, base, Settings.maxSafeSpeed or 320)
+    end
+    return base
 end
 
 -- ============================================================
@@ -1151,9 +1337,9 @@ local function cframeMoveTo(targetPos, opts)
     if hum.Health <= 0 then return false, "dead", 0 end
     if not targetPos then return false, "no_target", 0 end
 
-    local speed = opts.speed or Settings.stepperSpeed or 2500
-    local maxStep = opts.maxStep or Settings.stepperMaxStep or 250
-    local interval = opts.interval or Settings.stepperInterval or 0.03
+    local speed = opts.speed or Settings.stepperSpeed or 600
+    local maxStep = opts.maxStep or Settings.stepperMaxStep or 60
+    local interval = opts.interval or Settings.stepperInterval or 0.05
     local maxTime = opts.maxTime or 20
     local stopDist = opts.stopDist or 4
     local minTravel = opts.minTravel or 0
@@ -1244,14 +1430,15 @@ local function cframeMoveTo(targetPos, opts)
     return true, "ok", maxTravel
 end
 
+-- v4.7: terima opts.speed dari planner
 local function runNoclipTo(targetPos, opts)
     opts = opts or {}
     local root = getRootPart(); if not root then return false, "no_char", 0 end
     local dist = (targetPos - root.Position).Magnitude
-    local speed = Settings.stepperSpeed or 2500
+    local speed = opts.speed or Settings.stepperSpeed or 600
     local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
     return cframeMoveTo(targetPos, {
-        stepDist = opts.stepDist, interval = opts.interval, maxTime = maxTime,
+        interval = opts.interval, maxTime = maxTime,
         stopDist = opts.stopDist or 4, minTravel = opts.minTravel or 0, noclip = true,
         speed = speed, maxStep = opts.maxStep or Settings.stepperMaxStep,
     })
@@ -1262,10 +1449,10 @@ local function progressiveTeleport(targetPos, opts)
     local dist = 0
     local root = getRootPart()
     if root then dist = (targetPos - root.Position).Magnitude end
-    local speed = Settings.stepperSpeed or 2500
+    local speed = opts.speed or Settings.stepperSpeed or 600
     local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
     return cframeMoveTo(targetPos, {
-        stepDist = opts.stepDist, interval = opts.interval,
+        interval = opts.interval,
         maxTime = maxTime, stopDist = opts.stopDist or 4, noclip = true,
         speed = speed, maxStep = opts.maxStep or Settings.stepperMaxStep,
     })
@@ -1286,17 +1473,17 @@ local function enterBaseNatural(homePos)
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
         step("TP_OUTSIDE_BASE", fmtVec(tpTarget))
         local okP, rP = cframeMoveTo(tpTarget + Vector3.new(0, 3, 0), {
-            maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40),
+            maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40),
             stopDist = 10, noclip = true,
         })
         step("TP_BASE_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40), stopDist = 10 })
+            local okP2, rP2 = progressiveTeleport(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40), stopDist = 10 })
             step("TP_BASE_PROGRESSIVE", tostring(rP2))
             if not okP2 then return false, "tp_base_failed:" .. tostring(rP2) end
         end
     elseif distHome > 400 then
-        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40) })
+        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40) })
         step("BASE_NOCLIP_RUN", tostring(rN) .. " trav=" .. math.floor(trN or 0))
     end
 
@@ -1688,17 +1875,30 @@ local function performStealFull()
     local root = getRootPart(); if not root then return false, "no_root" end
     local distToPack = (standTarget - root.Position).Magnitude
 
+    -- ★ v4.7: rencana kecepatan adaptif (jarak + penjaga + rarity/zona)
+    local plan = planMissionSpeed(standTarget, cand.info.rarity)
+    if plan and not plan.ok then
+        State.standstill = false
+        failedUntil[pack] = tick() + 3
+        State.activeTargetPath = nil
+        step("GUARD_RISK", string.format("need=%.0f cap=%.0f gd=%.0f", plan.need or 0, plan.cap or 0, plan.guardDist or 9999))
+        return false, "guard_risk_skip"
+    end
+    local mvSpeed = (plan and plan.speed) or Settings.stepperSpeed
+    local mvStep  = (plan and plan.maxStep) or Settings.stepperMaxStep
+    step("SPEED_PLAN", string.format("spd=%.0f cap=%.0f df=%.2f cruise=%.0f gd=%.0f", mvSpeed, plan and plan.cap or 0, plan and plan.distFactor or 0, plan and plan.cruise or 0, plan and plan.guardDist or 9999))
+
     if Settings.autoTeleport and distToPack > Settings.approachTpDist + 20 then
         local dirToPack = (standTarget - root.Position).Unit
         local tpPoint = standTarget - dirToPack * Settings.approachTpDist
         step("TP_APPROACH", fmtVec(tpPoint))
         local okP, rP = cframeMoveTo(tpPoint + Vector3.new(0, 3, 0), {
-            maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40),
-            stopDist = 10, noclip = true,
+            maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 5, 6, 40),
+            stopDist = 10, noclip = true, speed = mvSpeed, maxStep = mvStep,
         })
         step("TP_APPROACH_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(standTarget, { maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40), stopDist = 6 })
+            local okP2, rP2 = progressiveTeleport(standTarget, { maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 5, 6, 40), stopDist = 6, speed = mvSpeed, maxStep = mvStep })
             step("TP_APPROACH_PROGRESSIVE", tostring(rP2))
             if not okP2 then State.standstill = false; failedUntil[pack] = tick() + 10; State.activeTargetPath = nil; return false, "tp_approach_failed:" .. tostring(rP2) end
         end
@@ -1707,8 +1907,8 @@ local function performStealFull()
     if Settings.noclipApproach then
         step("APPROACH_CFRAME", "target=" .. fmtVec(standTarget))
         local okA, rA, trA = cframeMoveTo(standTarget, {
-            maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 6, 6, 40),
-            stopDist = 3, noclip = true,
+            maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 6, 6, 40),
+            stopDist = 3, noclip = true, speed = mvSpeed, maxStep = mvStep,
         })
         step("APPROACH_RESULT", tostring(rA) .. " trav=" .. math.floor(trA or 0))
         if not okA then
@@ -1716,7 +1916,7 @@ local function performStealFull()
             return false, "approach_fail:" .. tostring(rA)
         end
     else
-        local okA, rA = cframeMoveTo(standTarget, { maxTime = 20, stopDist = 3, noclip = false })
+        local okA, rA = cframeMoveTo(standTarget, { maxTime = 20, stopDist = 3, noclip = false, speed = mvSpeed, maxStep = mvStep })
         if not okA then
             State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil
             return false, "approach_fail:" .. tostring(rA)
@@ -1734,7 +1934,7 @@ local function performStealFull()
         local dirToP = (ppos - root.Position)
         local targetPos = ppos - dirToP.Unit * math.max(2, maxDist - 2)
         targetPos = Vector3.new(targetPos.X, standTarget.Y, targetPos.Z)
-        cframeMoveTo(targetPos, { maxTime = 4, stopDist = 1, noclip = true })
+        cframeMoveTo(targetPos, { maxTime = 4, stopDist = 1, noclip = true, speed = mvSpeed, maxStep = mvStep })
     end
 
     State.standstill = true
@@ -1813,9 +2013,12 @@ local function performStealFull()
         step("DROP_PICKUP_RESULT", tostring(okDP) .. "|" .. tostring(rDP))
     end
 
+    -- ★ v4.7: escape dengan speed adaptif (cukup 1.25x speed penjaga)
     if Settings.noclipEscape then
         local curPos = root.Position; local toHome = homePos - curPos
         local distHomeNow = toHome.Magnitude
+        local escSpeed = planEscapeSpeed()
+        local escStep = math.clamp(escSpeed * 0.06, 4, Settings.stepperMaxStep or 60)
         if distHomeNow <= Settings.runTargetStuds * 0.5 then
             step("ESCAPE_SKIP", "near home")
         else
@@ -1823,6 +2026,7 @@ local function performStealFull()
             local escapeTarget = curPos + dirHome * Settings.runTargetStuds
             cframeMoveTo(escapeTarget, {
                 maxTime = 10, stopDist = 4, minTravel = Settings.runTargetStuds * 0.5, noclip = true,
+                speed = escSpeed, maxStep = escStep,
             })
         end
     end
@@ -1849,6 +2053,7 @@ task.spawn(function()
                 local success = (a == true)
                 local delay = success and Settings.stealDelay or 1.0
                 if b == "no_pack" then delay = 2.5 end
+                if b == "guard_risk_skip" then delay = 1.5 end -- v4.7: tunggu penjaga pergi
                 if b == "carry_no_place_after_base" or b == "carry_no_home" or b == "no_home" then delay = 3.0 end
                 if type(b) == "string" and (string.find(b, "tp_", 1, true) or string.find(b, "approach_fail", 1, true)) then delay = 2.0 end
                 task.wait(delay)
@@ -1874,7 +2079,7 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v4.5 ==")
+    add("== YantoHub Debug v4.7 ==")
     add(string.format("PlaceId %s | mode %s | busy %s | rarity=%s mode=%s unknownOK=%s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.rarityMode), tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
@@ -1886,9 +2091,12 @@ function env.YantoDebug()
     add(string.format("STEP: %s | detail: %s", tostring(State.lastStep), tostring(State.lastStepDetail)))
     add("lastReason: " .. tostring(State.lastReason))
     add("lastServerReply: " .. tostring(State.lastServerReply))
+    -- ★ v4.7: info penjaga terdekat
+    local gdbg = scanGuards(true)
+    add(string.format("Guard: nearest=%s dist=%.0f spd=%.0f chase=%s total=%d", gdbg.nearest and gdbg.nearest.model.Name or "none", gdbg.nearest and gdbg.nearest.dist or -1, gdbg.nearest and gdbg.nearest.speed or 0, tostring(gdbg.nearest and gdbg.nearest.chasing or false), #gdbg.entries))
     add("TouchedSummary: " .. tostring(State.lastTouchedSummary))
 
-    -- ★ NEW v4.5: cek PackId pack yang sedang dibawa
+    -- cek PackId pack yang sedang dibawa
     local char = getCharacter()
     if char then
         local partsSet = getCharPartSet(char)
@@ -1927,7 +2135,7 @@ function env.YantoDebug()
     end
     add("Packs remotes: " .. (#packRemoteNames > 0 and table.concat(packRemoteNames, ", ") or "none"))
 
-    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s finishDelay=%s stepperSpeed=%d maxStep=%d", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), tostring(Settings.finishDelay), Settings.stepperSpeed, Settings.stepperMaxStep))
+    add(string.format("Settings: useRemoteFarm=%s adaptive=%s maxSafe=%d autoOpen=%s dropPickup=%s portalRoute=%s finishDelay=%s", tostring(Settings.useRemoteFarm), tostring(Settings.adaptiveSpeed), Settings.maxSafeSpeed, tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), tostring(Settings.finishDelay)))
     local list = scanPacks()
     add("-- Kandidat (maks 8) --")
     for i = 1, math.min(8, #list) do
@@ -2068,7 +2276,7 @@ do
     corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
     local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
     corner(titleBar, 10); drag(titleBar, win)
-    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.5", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.7", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
     track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
@@ -2131,7 +2339,8 @@ do
         end))
     end
 
-    addToggle("Simple Farm (Remote) [v4.5 SPY]", "useRemoteFarm")
+    addToggle("Simple Farm (Remote) [SPY]", "useRemoteFarm")
+    addToggle("Adaptive Speed (anti-AC)", "adaptiveSpeed")
     addToggle("Auto Open setelah place", "autoOpen")
     addToggle("Auto Steal", "autoSteal", function() State.lastReason = Settings.autoSteal and "started" or "stopped" end)
     addToggle("Noclip Approach (ke pack)", "noclipApproach")
@@ -2184,22 +2393,24 @@ do
     end
 
     do
-        local cy = nextY(175)
-        local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 170), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = true, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
+        local cy = nextY(190)
+        local dbgBox = mk("TextBox", { Size = UDim2.new(1, 0, 0, 185), Position = UDim2.new(0, 0, 0, cy), BackgroundColor3 = Theme.Input, TextColor3 = Theme.Muted, TextSize = 10, ClearTextOnFocus = false, TextEditable = true, MultiLine = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, Text = "Tekan STEAL SEKARANG, cek STEP di sini.", ZIndex = 7 }, body)
         corner(dbgBox, 6)
         task.spawn(function()
             while alive do
                 if dbgBox and dbgBox.Parent then
                     local r = getRootPart()
                     local posTxt = r and fmtVec(r.Position) or "-"
-                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n remote: farm=%s lastGood=%s\n reply: %s\n pos: %s\n rarity: %s [%s]\n finishDelay: %s last=%.1f", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(Settings.useRemoteFarm), tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace.Name or "-"), tostring(State.lastServerReply), posTxt, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "min"), tostring(Settings.finishDelay), State.lastFinishDelayApplied)
+                    local g = scanGuards()
+                    local gTxt = g.nearest and string.format("%s@%.0f", g.nearest.model.Name, g.nearest.dist) or "none"
+                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n remote: farm=%s lastGood=%s\n reply: %s\n guard: %s\n pos: %s\n rarity: %s [%s] adaptive=%s", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(Settings.useRemoteFarm), tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace.Name or "-"), tostring(State.lastServerReply), gTxt, posTxt, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "min"), tostring(Settings.adaptiveSpeed))
                 end
                 task.wait(0.4)
             end
         end)
     end
 
-    body.CanvasSize = UDim2.new(0, 0, 0, y + 205)
+    body.CanvasSize = UDim2.new(0, 0, 0, y + 220)
 
     local statusLbl = mk("TextLabel", { Name = "Status", Size = UDim2.new(1, -16, 0, 34), Position = UDim2.new(0, 8, 1, -38), BackgroundColor3 = Theme.Card, Text = "IDLE | -", TextColor3 = Theme.Muted, TextScaled = true, TextWrapped = true, ZIndex = 7 }, win)
     corner(statusLbl, 6)
@@ -2230,4 +2441,4 @@ do
     end
 end
 
-print("[YantoHub] v4.5 loaded (Spy-Based Remote Patterns).")
+print("[YantoHub] v4.7 loaded (Adaptive Speed + Anti-Kick).")
