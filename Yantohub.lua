@@ -1,12 +1,10 @@
---[[ YantoHub v4.3 - Delta Compatible
-- FIX: isPackGoneOrCarried cek left_spawned (remote steal detect cepat)
-- FIX: tryRemoteSteal lebih cepat, stop early saat pack pindah, prioritas lastGood
-- FIX: tryRemotePlace deteksi pack masuk plot / carry cleared
-- FIX: enterBaseNatural & fallback base pakai noclip=true (anti barrier)
-- NEW: tombol COPY DEBUG (setclipboard/toclipboard) + print console
-- NEW: TextBox debug TextEditable=true
-- NEW: debug list semua remote (steal/place/open/sell)
-- Semua v4.2 tetap: Simple Farm remote, auto fallback movement, drop-pickup, finish delay
+--[[ YantoHub v4.4 - Delta Compatible
+- FIX: delta-time adaptive stepper (stepperSpeed 2500, maxStep 250) -> anti not_reached di FPS rendah
+- FIX: filter remote hanya Remotes.Packs (buang FX/gift/daily)
+- FIX: skip remote steal cepat kalau tidak ada Packs steal remote (hemat ~17s)
+- NEW: debug list semua remote di Remotes.Packs
+- NEW: snap ke target kalau dist <= stepLen
+- Semua v4.3 tetap: Simple Farm, drop-pickup, finish delay, COPY DEBUG, track, cleanup
 ]]
 
 local Players = game:GetService("Players")
@@ -23,7 +21,7 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v4.3 (Simple Farm Remote Mode)...")
+print("[YantoHub] Loading v4.4 (Simple Farm Remote Mode)...")
 
 -- ============================================================
 -- SETTINGS & STATE
@@ -47,8 +45,10 @@ local Settings = {
     portalSearchRadius = 600,
     slowWalkSpeed = 80,
     dropPickupTimeout = 8.0,
-    moveStepStuds = 60,
-    moveInterval = 0.05,
+    -- NEW v4.4 stepper
+    stepperSpeed = 2500,      -- studs/s target
+    stepperMaxStep = 250,     -- max studs per iterasi
+    stepperInterval = 0.03,   -- yield interval
     useRemoteFarm = true,
     autoOpen = false,
     remoteFireCooldown = 0.25,
@@ -631,7 +631,6 @@ local function isCarryingPack()
     return false
 end
 
--- FIX v4.3: deteksi pack keluar dari SpawnedPacks / masuk plot / gone
 local function isPackGoneOrCarried(pack)
     if isCarryingPack() then return true, "carrying" end
     if not pack or not pack.Parent then return true, "gone" end
@@ -821,7 +820,7 @@ local function pickBest(list)
 end
 
 -- ============================================================
--- SIMPLE FARM REMOTE SCANNER & FIRER
+-- SIMPLE FARM REMOTE SCANNER & FIRER (FILTER PACKS ONLY)
 -- ============================================================
 local remoteCache = {
     steal = {}, place = {}, open = {}, sell = {},
@@ -849,6 +848,11 @@ local function classifyRemoteName(name)
     return nil
 end
 
+local function isPackFolder(remote)
+    local full = string.lower(remote:GetFullName())
+    return string.find(full, "remotes.packs", 1, true) ~= nil
+end
+
 local function scanRemotes(force)
     if not force and tick() - remoteCache.scannedAt < 30 then return remoteCache end
     remoteCache.steal = {}
@@ -864,9 +868,11 @@ local function scanRemotes(force)
             for _, d in ipairs(desc) do
                 if not seen[d] and (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) then
                     seen[d] = true
-                    local kind = classifyRemoteName(d.Name)
-                    if kind and remoteCache[kind] then
-                        table.insert(remoteCache[kind], d)
+                    if isPackFolder(d) then
+                        local kind = classifyRemoteName(d.Name)
+                        if kind and remoteCache[kind] then
+                            table.insert(remoteCache[kind], d)
+                        end
                     end
                 end
             end
@@ -936,11 +942,10 @@ local function waitRemoteCooldown()
     State.lastRemoteFireAt = tick()
 end
 
--- FIX v4.3: cepat, stop early, deteksi left_spawned / in_plot / gone
 local function tryRemoteSteal(pack)
     local remotes = scanRemotes()
     if not remotes.steal or #remotes.steal == 0 then
-        return false, "no_steal_remote"
+        return false, "no_pack_steal_remote"
     end
     local patterns = buildArgPatterns(pack)
     local maxTime = Settings.remoteStealMaxTime or 9.0
@@ -960,11 +965,6 @@ local function tryRemoteSteal(pack)
         if remote and remote.Parent then
             for idx, args in ipairs(patterns) do
                 if not alive or tick() - startT > maxTime then break end
-                if rIdx == 1 and remote == remoteCache.lastGoodSteal and remoteCache.lastGoodStealArgIndex then
-                    if idx ~= remoteCache.lastGoodStealArgIndex then
-                        -- skip dulu, akan dicoba setelah saved index? biar simpel: coba saved dulu di awal
-                    end
-                end
                 waitRemoteCooldown()
                 fireRemote(remote, args)
                 tried = tried + 1
@@ -991,11 +991,10 @@ local function verifyRemotePlaceDone(pack, wasCarrying)
     return false, "still_carry"
 end
 
--- FIX v4.3: deteksi place sukses via own/placed/carry cleared
 local function tryRemotePlace(pack)
     local remotes = scanRemotes()
     if not remotes.place or #remotes.place == 0 then
-        return false, "no_place_remote"
+        return false, "no_pack_place_remote"
     end
     local wasCarrying = isCarryingPack()
     local patterns = pack and buildArgPatterns(pack) or { {}, {LocalPlayer} }
@@ -1037,7 +1036,7 @@ end
 
 local function tryRemoteOpen()
     local remotes = scanRemotes()
-    if not remotes.open or #remotes.open == 0 then return false, "no_open_remote" end
+    if not remotes.open or #remotes.open == 0 then return false, "no_pack_open_remote" end
     local okAny = false
     for _, remote in ipairs(remotes.open) do
         waitRemoteCooldown()
@@ -1048,7 +1047,7 @@ local function tryRemoteOpen()
 end
 
 -- ============================================================
--- CFrame STEPPER
+-- CFrame STEPPER (DELTA-TIME ADAPTIVE v4.4)
 -- ============================================================
 local function cframeMoveTo(targetPos, opts)
     opts = opts or {}
@@ -1056,12 +1055,15 @@ local function cframeMoveTo(targetPos, opts)
     if not root or not hum then return false, "no_char", 0 end
     if hum.Health <= 0 then return false, "dead", 0 end
     if not targetPos then return false, "no_target", 0 end
-    local stepDist = math.clamp(opts.stepDist or Settings.moveStepStuds or 60, 1, 200)
-    local interval = math.clamp(opts.interval or Settings.moveInterval or 0.05, 0.01, 0.2)
+
+    local speed = opts.speed or Settings.stepperSpeed or 2500
+    local maxStep = opts.maxStep or Settings.stepperMaxStep or 250
+    local interval = opts.interval or Settings.stepperInterval or 0.03
     local maxTime = opts.maxTime or 20
     local stopDist = opts.stopDist or 4
     local minTravel = opts.minTravel or 0
     local useNoclip = opts.noclip and true or false
+
     local prevStandstill = State.standstill
     State.standstill = true
     if useNoclip then setNoclip(true) end
@@ -1081,21 +1083,33 @@ local function cframeMoveTo(targetPos, opts)
     local startPos = root.Position
     local maxTravel = 0
     local startT = tick()
+    local lastT = startT
     local stuck = 0
     local okMove, reason = true, "ok"
 
     while alive and (tick() - startT) < maxTime do
+        local now = tick()
+        local dt = now - lastT
+        lastT = now
+        if dt <= 0 then dt = 0.016 end
+
         local cur = root.Position
         local travelled = (cur - startPos).Magnitude
         if travelled > maxTravel then maxTravel = travelled end
+
         local diff = targetPos - cur
         local dist = diff.Magnitude
         if dist <= stopDist then break end
         if minTravel > 0 and maxTravel >= minTravel and dist < 100 then break end
 
-        local stepLen = math.min(stepDist, dist)
-        if dist < stepDist * 2 then stepLen = math.max(1, dist * 0.5) end
-        local newPos = cur + diff.Unit * stepLen
+        local stepLen = math.clamp(speed * dt, 1, maxStep)
+        local newPos
+        if dist <= stepLen then
+            newPos = targetPos
+        else
+            newPos = cur + diff.Unit * stepLen
+        end
+
         local before = cur
         local okStep = pcall(function()
             root.Anchored = false
@@ -1109,7 +1123,9 @@ local function cframeMoveTo(targetPos, opts)
             root.CFrame = CFrame.new(newPos)
         end)
         if not okStep then okMove = false; reason = "cframe_error"; break end
+
         task.wait(interval)
+
         local after = root.Position
         if (after - before).Magnitude < 1.0 and stepLen > 3 then
             stuck = stuck + 1
@@ -1137,26 +1153,31 @@ local function runNoclipTo(targetPos, opts)
     opts = opts or {}
     local root = getRootPart(); if not root then return false, "no_char", 0 end
     local dist = (targetPos - root.Position).Magnitude
-    local stepDist = opts.stepDist or Settings.moveStepStuds or 60
-    local interval = opts.interval or Settings.moveInterval or 0.05
-    local speed = stepDist / interval
-    local maxTime = opts.maxTime or math.clamp(dist / math.max(speed, 100) * 1.5 + 2, 5, 30)
+    local speed = Settings.stepperSpeed or 2500
+    local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
     return cframeMoveTo(targetPos, {
-        stepDist = stepDist, interval = interval, maxTime = maxTime,
+        stepDist = opts.stepDist, interval = opts.interval, maxTime = maxTime,
         stopDist = opts.stopDist or 4, minTravel = opts.minTravel or 0, noclip = true,
+        speed = speed, maxStep = opts.maxStep or Settings.stepperMaxStep,
     })
 end
 
 local function progressiveTeleport(targetPos, opts)
     opts = opts or {}
+    local dist = 0
+    local root = getRootPart()
+    if root then dist = (targetPos - root.Position).Magnitude end
+    local speed = Settings.stepperSpeed or 2500
+    local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
     return cframeMoveTo(targetPos, {
-        stepDist = opts.stepDist or 50, interval = opts.interval or 0.05,
-        maxTime = opts.maxTime or 12, stopDist = opts.stopDist or 4, noclip = true,
+        stepDist = opts.stepDist, interval = opts.interval,
+        maxTime = maxTime, stopDist = opts.stopDist or 4, noclip = true,
+        speed = speed, maxStep = opts.maxStep or Settings.stepperMaxStep,
     })
 end
 
 -- ============================================================
--- ENTER BASE NATURAL (FIX v4.3 noclip=true untuk TP)
+-- ENTER BASE NATURAL
 -- ============================================================
 local function enterBaseNatural(homePos)
     local root = getRootPart(); local hum = getHumanoid()
@@ -1169,22 +1190,18 @@ local function enterBaseNatural(homePos)
     if Settings.autoTeleport and distHome > Settings.entryTpDist + 20 then
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
         step("TP_OUTSIDE_BASE", fmtVec(tpTarget))
-        -- FIX: noclip = true agar tidak mental di barrier
         local okP, rP = cframeMoveTo(tpTarget + Vector3.new(0, 3, 0), {
-            stepDist = Settings.moveStepStuds or 60,
-            interval = Settings.moveInterval or 0.05,
-            maxTime = math.clamp(distHome / 1200 + 3, 4, 30),
-            stopDist = 10,
-            noclip = true,
+            maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40),
+            stopDist = 10, noclip = true,
         })
         step("TP_BASE_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(homePos, { stepDist = 50, maxTime = math.clamp(distHome / 1000 + 3, 5, 25), stopDist = 10 })
+            local okP2, rP2 = progressiveTeleport(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40), stopDist = 10 })
             step("TP_BASE_PROGRESSIVE", tostring(rP2))
             if not okP2 then return false, "tp_base_failed:" .. tostring(rP2) end
         end
     elseif distHome > 400 then
-        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / 1000 * 1.5, 6, 30) })
+        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40) })
         step("BASE_NOCLIP_RUN", tostring(rN) .. " trav=" .. math.floor(trN or 0))
     end
 
@@ -1394,8 +1411,7 @@ local function placeCurrentCarry(pack)
     local okB, rB = enterBaseNatural(homePos)
     step("ENTER_BASE", tostring(rB))
     if not okB then
-        -- FIX: noclip true di fallback base
-        local okP, rP = cframeMoveTo(homePos, { stepDist = 50, maxTime = 14, stopDist = 8, noclip = true })
+        local okP, rP = cframeMoveTo(homePos, { maxTime = 20, stopDist = 8, noclip = true })
         step("BASE_TP_FALLBACK", tostring(rP))
         if not okP then return false, "base_fail:" .. tostring(rB) .. "_tp:" .. tostring(rP) end
     end
@@ -1411,7 +1427,7 @@ local function placeCurrentCarry(pack)
             if root and (root.Position - ppos).Magnitude > (maxD - 1.5) then
                 local dir = (ppos - root.Position)
                 local target = ppos - dir.Unit * math.max(2, maxD - 2)
-                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { stepDist = 20, maxTime = 3, stopDist = 1, noclip = true })
+                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { maxTime = 5, stopDist = 1, noclip = true })
             end
         end
         local fired, method = triggerPrompt(placePrompt, getRootPart())
@@ -1434,7 +1450,7 @@ local function placeCurrentCarry(pack)
         if pad then
             step("FINISH_PAD_FOUND", pad.Name .. " dist=" .. math.floor(padDist or 0))
             State.standstill = false
-            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { stepDist = 30, maxTime = 6, stopDist = 3, noclip = true })
+            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { maxTime = 6, stopDist = 3, noclip = true })
             State.standstill = true
             task.wait(Settings.placeFinishTimeout or 5.0)
             State.standstill = false
@@ -1513,7 +1529,6 @@ local function performStealFull()
 
     local pack, prompt = cand.obj, cand.prompt
 
-    -- SIMPLE FARM REMOTE STEAL
     if Settings.useRemoteFarm then
         local remotes = scanRemotes()
         if remotes.steal and #remotes.steal > 0 then
@@ -1525,7 +1540,6 @@ local function performStealFull()
                 step("CARRY_VERIFY", "true|remote")
                 task.wait(0.25)
 
-                -- Kalau remote steal langsung masuk plot / gone
                 if pack and (isOwn(pack) or isPackInPlaced(pack)) then
                     waitFinishDelay(pack)
                     local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
@@ -1566,7 +1580,7 @@ local function performStealFull()
             end
             step("REMOTE_STEAL_FALLBACK", "ke movement: " .. tostring(rRS))
         else
-            step("REMOTE_STEAL_SKIP", "no steal remote, pakai movement")
+            step("REMOTE_STEAL_SKIP", "no pack steal remote, pakai movement")
         end
     end
 
@@ -1585,12 +1599,12 @@ local function performStealFull()
         local tpPoint = standTarget - dirToPack * Settings.approachTpDist
         step("TP_APPROACH", fmtVec(tpPoint))
         local okP, rP = cframeMoveTo(tpPoint + Vector3.new(0, 3, 0), {
-            stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
-            maxTime = math.clamp(distToPack / 1200 + 3, 4, 30), stopDist = 10, noclip = true,
+            maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40),
+            stopDist = 10, noclip = true,
         })
         step("TP_APPROACH_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(standTarget, { stepDist = 50, maxTime = math.clamp(distToPack / 1000 + 3, 5, 25), stopDist = 6 })
+            local okP2, rP2 = progressiveTeleport(standTarget, { maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 5, 6, 40), stopDist = 6 })
             step("TP_APPROACH_PROGRESSIVE", tostring(rP2))
             if not okP2 then State.standstill = false; failedUntil[pack] = tick() + 10; State.activeTargetPath = nil; return false, "tp_approach_failed:" .. tostring(rP2) end
         end
@@ -1599,8 +1613,8 @@ local function performStealFull()
     if Settings.noclipApproach then
         step("APPROACH_CFRAME", "target=" .. fmtVec(standTarget))
         local okA, rA, trA = cframeMoveTo(standTarget, {
-            stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
-            maxTime = 20, stopDist = 3, noclip = true,
+            maxTime = math.clamp(distToPack / (Settings.stepperSpeed or 2500) * 1.5 + 6, 6, 40),
+            stopDist = 3, noclip = true,
         })
         step("APPROACH_RESULT", tostring(rA) .. " trav=" .. math.floor(trA or 0))
         if not okA then
@@ -1608,7 +1622,7 @@ local function performStealFull()
             return false, "approach_fail:" .. tostring(rA)
         end
     else
-        local okA, rA = cframeMoveTo(standTarget, { stepDist = Settings.moveStepStuds or 60, maxTime = 15, stopDist = 3, noclip = false })
+        local okA, rA = cframeMoveTo(standTarget, { maxTime = 20, stopDist = 3, noclip = false })
         if not okA then
             State.standstill = false; failedUntil[pack] = tick() + 12; State.activeTargetPath = nil
             return false, "approach_fail:" .. tostring(rA)
@@ -1626,7 +1640,7 @@ local function performStealFull()
         local dirToP = (ppos - root.Position)
         local targetPos = ppos - dirToP.Unit * math.max(2, maxDist - 2)
         targetPos = Vector3.new(targetPos.X, standTarget.Y, targetPos.Z)
-        cframeMoveTo(targetPos, { stepDist = 10, maxTime = 2, stopDist = 1, noclip = true })
+        cframeMoveTo(targetPos, { maxTime = 4, stopDist = 1, noclip = true })
     end
 
     State.standstill = true
@@ -1697,7 +1711,7 @@ local function performStealFull()
                 local tpTarget = portalPos
                 if dirH.Magnitude > 0.1 then tpTarget = portalPos - dirH.Unit * 15 end
                 step("PORTAL_TP", portal.Name)
-                progressiveTeleport(tpTarget, { stepDist = 50, maxTime = 10, stopDist = 6 })
+                progressiveTeleport(tpTarget, { maxTime = 12, stopDist = 6 })
                 task.wait(0.4)
             end
         end
@@ -1714,8 +1728,7 @@ local function performStealFull()
             local dirHome = distHomeNow > 0.1 and toHome.Unit or Vector3.new(1, 0, 0)
             local escapeTarget = curPos + dirHome * Settings.runTargetStuds
             cframeMoveTo(escapeTarget, {
-                stepDist = Settings.moveStepStuds or 60, interval = Settings.moveInterval or 0.05,
-                maxTime = 8, stopDist = 4, minTravel = Settings.runTargetStuds * 0.5, noclip = true,
+                maxTime = 10, stopDist = 4, minTravel = Settings.runTargetStuds * 0.5, noclip = true,
             })
         end
     end
@@ -1767,7 +1780,7 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v4.3 ==")
+    add("== YantoHub Debug v4.4 ==")
     add(string.format("PlaceId %s | mode %s | busy %s | rarity=%s mode=%s unknownOK=%s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.rarityMode), tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
@@ -1789,7 +1802,20 @@ function env.YantoDebug()
     add("lastGoodSteal: " .. tostring(remoteCache.lastGoodSteal and remoteCache.lastGoodSteal:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodStealArgIndex or "-"))
     add("lastGoodPlace: " .. tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace:GetFullName() or "nil") .. " arg#" .. tostring(remoteCache.lastGoodPlaceArgIndex or "-"))
 
-    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s finishDelay=%s", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), tostring(Settings.finishDelay)))
+    -- v4.4: list semua remote di Remotes.Packs
+    local packsFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    if packsFolder then packsFolder = packsFolder:FindFirstChild("Packs") end
+    local packRemoteNames = {}
+    if packsFolder then
+        for _, d in ipairs(packsFolder:GetDescendants()) do
+            if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+                table.insert(packRemoteNames, d.Name .. "(" .. d.ClassName .. ")")
+            end
+        end
+    end
+    add("Packs remotes: " .. (#packRemoteNames > 0 and table.concat(packRemoteNames, ", ") or "none"))
+
+    add(string.format("Settings: useRemoteFarm=%s autoOpen=%s dropPickup=%s portalRoute=%s finishDelay=%s stepperSpeed=%d maxStep=%d", tostring(Settings.useRemoteFarm), tostring(Settings.autoOpen), tostring(Settings.useDropPickup), tostring(Settings.usePortalRoute), tostring(Settings.finishDelay), Settings.stepperSpeed, Settings.stepperMaxStep))
     local list = scanPacks()
     add("-- Kandidat (maks 8) --")
     for i = 1, math.min(8, #list) do
@@ -1930,7 +1956,7 @@ do
     corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
     local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
     corner(titleBar, 10); drag(titleBar, win)
-    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.3", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.4", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
     track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
@@ -2018,7 +2044,6 @@ do
         State.lastReason = ok and tostring(b or a) or ("error:" .. tostring(a))
     end)
     addButton("ANALISIS DEBUG", Theme.Warn, function() env.YantoDebug() end)
-    -- NEW v4.3: COPY DEBUG
     addButton("COPY DEBUG (Clipboard)", Theme.Ok, function()
         local txt = env.YantoDebug()
         local ok = false
@@ -2093,4 +2118,4 @@ do
     end
 end
 
-print("[YantoHub] v4.3 loaded (Simple Farm Remote Mode).")
+print("[YantoHub] v4.4 loaded (Simple Farm Remote Mode).")
