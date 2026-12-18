@@ -1,10 +1,12 @@
---[[ YantoHub v4.7 - Delta Compatible
-- v4.5: pola argumen spy-based {Position=V3, PackId="uuid"}, UUID detection, fireRemote timeout, drag fix
-- v4.6: ANTI-KICK 267 -> tidak pernah kirim Instance/Player ke remote; CarryAction = remote steal;
-        OpenOwned saja yang di-fire untuk open; stepper default lebih manusiawi
-- v4.7: ADAPTIVE SPEED PLANNER -> speed dihitung dari jarak misi + ancaman penjaga + profil rarity/zona;
-        misi dibatalkan (GUARD_RISK) kalau butuh speed di atas batas aman
-- v4.7b: FIX speed benar-benar skala jarak (distRefNear/distRefFar) + lantai speed per rarity
+--[[ YantoHub v4.8 - Delta Compatible
+- FIX v4.8: enterBaseNatural & BASE_TP_FALLBACK memakai adaptive speed (planMissionSpeed) + anti-stuck/anti-bolak-balik
+- FIX v4.8: pulihkan WalkSpeed asli setelah cframeMoveTo / enterBaseNatural / tryDropPickup / cleanup (anti beku)
+- FIX v4.8: planMissionSpeed -> fix zoneProfile(distTargetToHome), fix GUARD_RISK palsu tanpa penjaga, clamp setelah jitter
+- FIX v4.8: tryRemotePlace -> cek isi tabel respons server (anti false-positive table error) + anti double-retry + autoOpen
+- FIX v4.8: tombol KE HOME (NATURAL) & STEAL SEKARANG pakai lock State.busy (anti bentrok gerak bolak-balik)
+- FIX v4.8: STEAL_REMOTE_HINTS hapus "carry" umum; OPEN_REMOTE_EXCLUDE pakai substring; getPackIdFromAttrs cek ""
+- FIX v4.8: scanGuards -> weak byModel, WalkToPart/WalkToPoint, clamp speed, tidak scan tiap 0.4s saat UI tertutup
+- DIAG v4.8: serialize tabel lastServerReply + tampilkan daftar NPC terdekat jika Guard total=0 + speedPlan terakhir
 ]]
 
 local Players = game:GetService("Players")
@@ -21,7 +23,7 @@ if env.__YantoSAAPCleanup then pcall(env.__YantoSAAPCleanup) end
 local alive = true
 local connections = {}
 local function track(c) table.insert(connections, c) return c end
-print("[YantoHub] Loading v4.7 (Adaptive Speed + Anti-Kick)...")
+print("[YantoHub] Loading v4.8 (Base Return + Speed Planner Fix)...")
 
 -- ============================================================
 -- SETTINGS & STATE
@@ -83,6 +85,8 @@ local State = {
     lastFinishDelayApplied = 0,
     lastRemoteFireAt = 0,
     lastServerReply = "-",
+    lastSpeedPlan = "-",
+    origWalkSpeed = nil,
 }
 
 local function step(name, detail)
@@ -108,8 +112,8 @@ local PICKUP_WORDS = {"pickup","pick up","ambil","grab","collect","raise","angka
 local PORTAL_WORDS = {"portal","teleport","gate","finish","exit","return","lobby","base","home"}
 local FINISH_PAD_WORDS = {"finish","place","deliver","submit","sell","hatch","store","simpan","taruh","complete","selesai","zone","pad"}
 
--- v4.6: "carryaction"/"carry" ditambah -> CarryAction terdeteksi sebagai remote steal
-local STEAL_REMOTE_HINTS = {"carryaction","carry","steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
+-- v4.8: hanya "carryaction" (hapus "carry" umum agar event CarryChanged/StopCarry tidak ikut ditembak)
+local STEAL_REMOTE_HINTS = {"carryaction","steal","curi","claim","grab","take","snatch","loot","pickuppack","takepack","stealpack","grabpack"}
 local PLACE_REMOTE_HINTS = {"place","drop","deliver","store","taruh","simpan","submit","finish","complete","putpack","placepack","deliverpack"}
 local OPEN_REMOTE_HINTS = {"open","hatch","unbox","buka","reveal","openpack"}
 local OPEN_REMOTE_EXCLUDE = {"opened"} -- v4.6: "Opened" itu event notifikasi, bukan perintah
@@ -164,7 +168,6 @@ end
 -- ============================================================
 local function hasAny(name, keys)
     local l = string.lower(tostring(name or ""))
-    if string.find(l, "backpack", 1, true) then return false end
     for _, k in ipairs(keys) do
         if string.find(l, k, 1, true) then return true end
     end
@@ -239,9 +242,30 @@ local function getRunSpeed()
     return clampScriptSpeed(base)
 end
 
+local function captureWalkSpeed(hum)
+    if hum and State.origWalkSpeed == nil and hum.WalkSpeed and hum.WalkSpeed > 0 then
+        State.origWalkSpeed = hum.WalkSpeed
+    end
+end
+
+local function restoreWalkSpeed(hum)
+    hum = hum or getHumanoid()
+    if not hum then return end
+    if State.standstill then return end
+    if Settings.lockSpeed then
+        local target = getRunSpeed()
+        pcall(function() hum.WalkSpeed = target end)
+        return
+    end
+    local restore = (State.origWalkSpeed and State.origWalkSpeed > 0) and State.origWalkSpeed or 16
+    State.origWalkSpeed = nil
+    pcall(function() hum.WalkSpeed = restore end)
+end
+
 local function applySpeedForce()
     local hum = getHumanoid(); if not hum then return end
     if State.standstill then
+        captureWalkSpeed(hum)
         if hum.WalkSpeed ~= 0 then pcall(function() hum.WalkSpeed = 0 end) end
         return
     end
@@ -864,7 +888,7 @@ local function classifyRemoteName(name)
         if string.find(l, w, 1, true) then
             local excluded = false
             for _, ex in ipairs(OPEN_REMOTE_EXCLUDE) do
-                if l == ex then excluded = true; break end
+                if string.find(l, ex, 1, true) then excluded = true; break end
             end
             if not excluded then return "open" end
         end
@@ -921,7 +945,7 @@ local function getPackIdFromAttrs(pack)
     for k, v in pairs(pack:GetAttributes()) do
         local l = string.lower(k)
         if (l == "packid" or l == "id" or l == "uuid" or l == "packuuid" or l == "packuid")
-           and (type(v) == "string" or type(v) == "number") then
+           and ((type(v) == "string" and v ~= "") or type(v) == "number") then
             return v
         end
     end
@@ -935,7 +959,7 @@ local function getPackIdFromAttrs(pack)
             if string.find(l, w, 1, true) then bad = true; break end
         end
         if not bad and string.find(l, "id", 1, true)
-           and (type(v) == "number" or type(v) == "string") then
+           and (type(v) == "number" or (type(v) == "string" and v ~= "")) then
             return v
         end
     end
@@ -1026,6 +1050,54 @@ local function fireRemote(remote, args, timeout)
     return okCall, result
 end
 
+-- v4.8: format respons server (termasuk isi table) agar debug tidak cuma "table: 0x..."
+local function fmtReply(v, depth)
+    depth = depth or 0
+    local t = type(v)
+    if t == "table" then
+        if depth >= 2 then return "{...}" end
+        local parts, count = {}, 0
+        for k, val in pairs(v) do
+            count = count + 1
+            if count > 8 then parts[#parts + 1] = "..."; break end
+            parts[#parts + 1] = tostring(k) .. "=" .. fmtReply(val, depth + 1)
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    local s = tostring(v)
+    if #s > 160 then s = s:sub(1, 160) .. "..." end
+    return s
+end
+
+-- v4.8: hanya anggap sukses instan jika respons benar-benar menandakan sukses
+local FAIL_REPLY_WORDS = {"error", "fail", "invalid", "denied", "cannot", "too far", "cooldown", "not found", "missing", "already", "full", "not carrying", "not enough"}
+local function isServerReplySuccess(reply)
+    if reply == nil or reply == false or reply == "invoke_timeout" then return false end
+    if reply == true then return true end
+    local t = type(reply)
+    if t == "table" then
+        for _, k in ipairs({"ok", "Ok", "success", "Success", "placed", "Placed"}) do
+            if reply[k] == false then return false end
+            if reply[k] == true then return true end
+        end
+        for _, k in ipairs({"err", "Err", "error", "Error", "reason", "Reason"}) do
+            if reply[k] ~= nil and reply[k] ~= false and reply[k] ~= "" then return false end
+        end
+        -- tabel tanpa penanda sukses eksplisit -> jangan langsung dianggap sukses, biar verify yang pastikan
+        return false
+    end
+    if t == "string" then
+        local l = string.lower(reply)
+        if l == "" then return false end
+        for _, w in ipairs(FAIL_REPLY_WORDS) do
+            if string.find(l, w, 1, true) then return false end
+        end
+        if l == "ok" or l == "success" or l == "placed" or l == "done" then return true end
+        return false
+    end
+    return false
+end
+
 local function waitRemoteCooldown()
     local cd = Settings.remoteFireCooldown or 0.6
     local t0 = tick()
@@ -1060,10 +1132,10 @@ local function tryRemoteSteal(pack)
             for idx, args in ipairs(patterns) do
                 if not alive or tick() - startT > maxTime then break end
                 waitRemoteCooldown()
-                local okFire, srvReply = fireRemote(remote, args, 3.0)
+                local okFire, srvReply = fireRemote(remote, args, Settings.remoteInvokeTimeout)
                 tried = tried + 1
-                if okFire and srvReply ~= nil and srvReply ~= false then
-                    State.lastServerReply = tostring(srvReply)
+                if srvReply ~= nil then
+                    State.lastServerReply = fmtReply(srvReply)
                 end
                 local verifyStart = tick()
                 while alive and tick() - verifyStart < 0.35 do
@@ -1114,18 +1186,18 @@ local function tryRemotePlace(pack)
             for idx, args in ipairs(patterns) do
                 if not alive or tick() - startT > maxTime then break end
                 waitRemoteCooldown()
-                local okFire, srvReply = fireRemote(remote, args, 3.0)
+                local okFire, srvReply = fireRemote(remote, args, Settings.remoteInvokeTimeout)
                 tried = tried + 1
 
                 if srvReply ~= nil then
                     lastReply = srvReply
-                    State.lastServerReply = tostring(srvReply)
+                    State.lastServerReply = fmtReply(srvReply)
                 end
 
-                if okFire and srvReply ~= nil and srvReply ~= false and srvReply ~= "invoke_timeout" then
+                if okFire and isServerReplySuccess(srvReply) then
                     remoteCache.lastGoodPlace = remote
                     remoteCache.lastGoodPlaceArgIndex = idx
-                    return true, remote.Name .. "#" .. idx .. "(server_reply=" .. tostring(srvReply) .. ")"
+                    return true, remote.Name .. "#" .. idx .. "(server_reply=" .. fmtReply(srvReply) .. ")"
                 end
 
                 local verifyStart = tick()
@@ -1141,7 +1213,7 @@ local function tryRemotePlace(pack)
             end
         end
     end
-    local replyTxt = lastReply and (" last_reply=" .. tostring(lastReply)) or ""
+    local replyTxt = lastReply ~= nil and (" last_reply=" .. fmtReply(lastReply)) or ""
     return false, "remote_place_no_effect tried=" .. tried .. replyTxt
 end
 
@@ -1153,7 +1225,7 @@ local function tryRemoteOpen()
     for _, remote in ipairs(remotes.open) do
         if remote:IsA("RemoteFunction") then
             waitRemoteCooldown()
-            local ok = fireRemote(remote, {}, 3.0)
+            local ok = fireRemote(remote, {}, Settings.remoteInvokeTimeout)
             if ok then okAny = true end
         end
     end
@@ -1168,7 +1240,7 @@ end
 local GUARD_WORDS = {"guard","penjaga","police","polisi","security","cop","patrol","watch","npc"}
 
 local GuardState = {
-    entries = {}, byModel = {}, lastScan = 0, nearest = nil,
+    entries = {}, byModel = setmetatable({}, { __mode = "k" }), lastScan = 0, nearest = nil, otherHumanoids = {},
 }
 
 local function scanGuards(force)
@@ -1179,6 +1251,7 @@ local function scanGuards(force)
     if not root then return GuardState end
 
     local found = {}
+    local others = {}
     for _, d in ipairs(workspace:GetDescendants()) do
         if d:IsA("Humanoid") and d.Health > 0 and d.Parent then
             local model = d.Parent
@@ -1189,18 +1262,26 @@ local function scanGuards(force)
                     if string.find(nm, w, 1, true) then hit = true; break end
                 end
                 if not hit then
-                    local okMT, mt = pcall(function() return d.MoveTarget end)
-                    if okMT and mt and (mt.Position - root.Position).Magnitude < 80 then hit = true end
+                    -- v4.8: properti standar Humanoid adalah WalkToPart / WalkToPoint (bukan MoveTarget)
+                    local okWP, wp = pcall(function() return d.WalkToPart end)
+                    if okWP and wp and (wp.Position - root.Position).Magnitude < 80 then
+                        hit = true
+                    else
+                        local okPT, pt = pcall(function() return d.WalkToPoint end)
+                        if okPT and pt and pt.Magnitude > 0.1 and (pt - root.Position).Magnitude < 80 then
+                            hit = true
+                        end
+                    end
                 end
-                if hit then
-                    local hr = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChildWhichIsA("BasePart", true)
-                    if hr then
-                        local dist = (hr.Position - root.Position).Magnitude
+                local hr = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChildWhichIsA("BasePart", true)
+                if hr then
+                    local dist = (hr.Position - root.Position).Magnitude
+                    if hit then
                         if dist < 400 then
                             local prev = GuardState.byModel[model]
                             local speed = 0
                             if prev and prev.t and (now - prev.t) > 0.05 then
-                                speed = (hr.Position - prev.pos).Magnitude / (now - prev.t)
+                                speed = math.clamp((hr.Position - prev.pos).Magnitude / (now - prev.t), 0, 200)
                             end
                             local chasing = (prev and prev.dist and dist < prev.dist - 0.5) or false
                             GuardState.byModel[model] = { pos = hr.Position, t = now, dist = dist }
@@ -1208,6 +1289,8 @@ local function scanGuards(force)
                         else
                             GuardState.byModel[model] = nil
                         end
+                    elseif dist < 400 and #others < 6 then
+                        others[#others + 1] = string.format("%s@%.0f", model.Name, dist)
                     end
                 end
             end
@@ -1220,6 +1303,7 @@ local function scanGuards(force)
     end
     GuardState.nearest = best
     GuardState.entries = found
+    GuardState.otherHumanoids = others
     return GuardState
 end
 
@@ -1249,11 +1333,13 @@ local function zoneProfile(distFromHome)
     return { capMul = 1.00 }
 end
 
-local function planMissionSpeed(targetPos, rarity)
+local function planMissionSpeed(targetPos, rarity, isReturnLeg)
     if not Settings.adaptiveSpeed then
-        return { ok=true, speed=Settings.stepperSpeed, maxStep=Settings.stepperMaxStep,
-                 cap=Settings.stepperSpeed, need=0, guardDist=math.huge, guardSpeed=0,
-                 distFactor=1, cruise=Settings.stepperSpeed }
+        local res = { ok=true, speed=Settings.stepperSpeed, maxStep=Settings.stepperMaxStep,
+                      cap=Settings.stepperSpeed, need=0, guardDist=math.huge, guardSpeed=0,
+                      distFactor=1, cruise=Settings.stepperSpeed, guardThreat=false }
+        State.lastSpeedPlan = string.format("off spd=%.0f", res.speed)
+        return res
     end
     local root = getRootPart()
     if not root or not targetPos then return nil end
@@ -1261,57 +1347,62 @@ local function planMissionSpeed(targetPos, rarity)
     local home = getHomePos() or root.Position
     local distToTarget = (targetPos - root.Position).Magnitude
     local distTargetToHome = (targetPos - home).Magnitude
-    local missionDist = distToTarget + distTargetToHome
+    -- v4.8: untuk pulang ke base, hitung jarak 1 arah (distToTarget); untuk berangkat, pergi+pulang
+    local missionDist = isReturnLeg and distToTarget or (distToTarget + distTargetToHome)
 
     local g = scanGuards()
     local guard = g.nearest
 
     local rp = RARITY_SPEED_PROFILE[string.lower(tostring(rarity or ""))] or RARITY_SPEED_PROFILE.default
-    local zp = zoneProfile(distToTarget)
+    -- v4.8: pakai jarak dari base (distFromHome), bukan jarak karakter ke target
+    local zoneDist = isReturnLeg and distToTarget or distTargetToHome
+    local zp = zoneProfile(zoneDist)
 
-    local cap = (Settings.maxSafeSpeed or 320) * rp.capMul * zp.capMul
-    cap = math.clamp(cap, Settings.minNaturalSpeed or 48, Settings.maxSafeSpeed or 320)
+    local minNat = Settings.minNaturalSpeed or 48
+    local maxSafe = Settings.maxSafeSpeed or 320
+    local cap = math.clamp(maxSafe * rp.capMul * zp.capMul, minNat, maxSafe)
 
     local guardDist = guard and guard.dist or math.huge
     local guardSpeed = guard and guard.speed or 0
+    local guardThreat = (guard ~= nil and guardDist < (Settings.guardAwareRadius or 250))
 
-    -- ★ v4.7b: speed SKALA DENGAN JARAK (dekat=santai, jauh=kenceng)
+    -- skala speed berdasarkan jarak
     local near = Settings.distRefNear or 300
     local far  = Settings.distRefFar or 3000
     local distFactor = math.clamp((missionDist - near) / math.max(far - near, 1), 0, 1)
 
-    local minNat = Settings.minNaturalSpeed or 48
     local cruiseForDist = minNat + (cap - minNat) * distFactor
     cruiseForDist = math.max(cruiseForDist, cap * (rp.floor or 0))
 
     local timeBudget = missionDist / math.max(cruiseForDist, 1)
 
-    -- penjaga mengancam? perketat waktu (boleh ngebut, tetap <= cap)
-    if guard and guardDist < (Settings.guardAwareRadius or 250) then
+    if guardThreat then
         local gSpeed = math.max(guardSpeed, 16)
         local tIntercept = guardDist / gSpeed
         timeBudget = math.min(timeBudget, tIntercept * (Settings.guardSafetyMargin or 0.7))
+        timeBudget = timeBudget * rp.urgency
     end
 
-    timeBudget = timeBudget * rp.urgency
     local minNeeded = missionDist / math.max(timeBudget, 0.5)
 
-    -- ★ KUNCI ANTI-ABNORMAL: butuh speed > cap? BATALKAN misi.
-    if minNeeded > cap then
+    -- v4.8: GUARD_RISK hanya membatalkan misi berangkat saat ada ancaman penjaga nyata
+    if guardThreat and minNeeded > cap and not isReturnLeg then
+        State.lastSpeedPlan = string.format("SKIP need=%.0f cap=%.0f gd=%.0f d=%.0f", minNeeded, cap, guardDist, missionDist)
         return { ok=false, reason="guard_risk", need=minNeeded, cap=cap,
                  guardDist=guardDist, guardSpeed=guardSpeed, missionDist=missionDist,
-                 distFactor=distFactor, cruise=cruiseForDist }
+                 distFactor=distFactor, cruise=cruiseForDist, guardThreat=true }
     end
 
-    local speed = math.clamp(minNeeded * (Settings.speedHeadroom or 1.15),
-                             Settings.minNaturalSpeed or 48, cap)
-    speed = speed * (1 + math.random(-6, 6) / 100) -- jitter ±6% biar tidak konstan seperti bot
+    local rawSpeed = guardThreat and math.min(minNeeded * (Settings.speedHeadroom or 1.15), cap) or math.min(minNeeded, cap)
+    local speed = math.clamp(rawSpeed, minNat, cap)
+    speed = math.clamp(speed * (1 + math.random(-6, 6) / 100), minNat, cap) -- clamp ulang setelah jitter
 
     local maxStep = math.clamp(speed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+    State.lastSpeedPlan = string.format("%s spd=%.0f need=%.0f cap=%.0f d=%.0f df=%.2f gd=%.0f", isReturnLeg and "RET" or "GO", speed, minNeeded, cap, missionDist, distFactor, guardThreat and guardDist or -1)
 
     return { ok=true, speed=speed, maxStep=maxStep, cap=cap, need=minNeeded,
              guardDist=guardDist, guardSpeed=guardSpeed, missionDist=missionDist,
-             timeBudget=timeBudget, distFactor=distFactor, cruise=cruiseForDist }
+             timeBudget=timeBudget, distFactor=distFactor, cruise=cruiseForDist, guardThreat=guardThreat }
 end
 
 -- Speed kabur: cukup 1.25x speed penjaga yang mengejar (tidak lebih)
@@ -1345,6 +1436,7 @@ local function cframeMoveTo(targetPos, opts)
     local minTravel = opts.minTravel or 0
     local useNoclip = opts.noclip and true or false
 
+    captureWalkSpeed(hum)
     local prevStandstill = State.standstill
     State.standstill = true
     if useNoclip then setNoclip(true) end
@@ -1408,7 +1500,9 @@ local function cframeMoveTo(targetPos, opts)
         task.wait(interval)
 
         local after = root.Position
-        if (after - before).Magnitude < 1.0 and stepLen > 3 then
+        -- v4.8: aktif juga saat kecepatan rendah (stepLen bisa ~2.4 pada 48 studs/s)
+        local minMove = math.min(1.0, stepLen * 0.4)
+        if stepLen > 1.2 and (after - before).Magnitude < minMove then
             stuck = stuck + 1
             if stuck >= 4 then okMove = false; reason = "blocked_revert"; break end
         else
@@ -1419,9 +1513,14 @@ local function cframeMoveTo(targetPos, opts)
     if useNoclip then setNoclip(false) end
     State.standstill = prevStandstill
     pcall(function()
-        if hum then hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end
+        if hum then hum:Move(Vector3.zero, false) end
         root.AssemblyLinearVelocity = Vector3.zero
     end)
+    if not State.standstill then
+        restoreWalkSpeed(hum)
+    else
+        pcall(function() if hum then hum.WalkSpeed = 0 end end)
+    end
 
     if not okMove then return false, reason, maxTravel end
     local finalDiff = (targetPos - root.Position).Magnitude
@@ -1436,7 +1535,7 @@ local function runNoclipTo(targetPos, opts)
     local root = getRootPart(); if not root then return false, "no_char", 0 end
     local dist = (targetPos - root.Position).Magnitude
     local speed = opts.speed or Settings.stepperSpeed or 600
-    local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
+    local maxTime = opts.maxTime or math.clamp(dist / math.max(speed, 1) * 1.6 + 6, 8, 120)
     return cframeMoveTo(targetPos, {
         interval = opts.interval, maxTime = maxTime,
         stopDist = opts.stopDist or 4, minTravel = opts.minTravel or 0, noclip = true,
@@ -1450,7 +1549,7 @@ local function progressiveTeleport(targetPos, opts)
     local root = getRootPart()
     if root then dist = (targetPos - root.Position).Magnitude end
     local speed = opts.speed or Settings.stepperSpeed or 600
-    local maxTime = opts.maxTime or math.clamp(dist / speed * 1.5 + 5, 6, 40)
+    local maxTime = opts.maxTime or math.clamp(dist / math.max(speed, 1) * 1.6 + 6, 8, 120)
     return cframeMoveTo(targetPos, {
         interval = opts.interval,
         maxTime = maxTime, stopDist = opts.stopDist or 4, noclip = true,
@@ -1461,50 +1560,90 @@ end
 -- ============================================================
 -- ENTER BASE NATURAL
 -- ============================================================
-local function enterBaseNatural(homePos)
+local function enterBaseNatural(homePos, opts)
+    opts = opts or {}
     local root = getRootPart(); local hum = getHumanoid()
     if not root or not hum or not homePos then return false, "no_char_or_home" end
     if hum.Health <= 0 then return false, "dead" end
     local cur = root.Position
     local toHome = homePos - cur
     local distHome = toHome.Magnitude
+    if distHome <= 8 then
+        step("ENTERED_BASE", "already_home dist=" .. math.floor(distHome))
+        restoreWalkSpeed(hum)
+        return true, "already_home"
+    end
 
-    if Settings.autoTeleport and distHome > Settings.entryTpDist + 20 then
+    captureWalkSpeed(hum)
+    -- v4.8: hitung speed pulang dari planner (jarak 1 arah + ancaman penjaga)
+    local plan = planMissionSpeed(homePos, opts.rarity, true)
+    local mvSpeed = opts.speed or (plan and plan.speed) or (Settings.adaptiveSpeed and Settings.maxSafeSpeed or Settings.stepperSpeed)
+    local mvStep = opts.maxStep or (plan and plan.maxStep) or math.clamp(mvSpeed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+    local mvMaxTime = math.clamp(distHome / math.max(mvSpeed, 1) * 1.6 + 8, 10, 120)
+    step("HOME_SPEED_PLAN", string.format("d=%.0f spd=%.0f step=%.0f maxT=%.0f", distHome, mvSpeed, mvStep, mvMaxTime))
+
+    -- v4.8: langsung melaju ke luar base hanya kalau cukup jauh (> entryTpDist + 80) agar tidak mundur/bolak-balik
+    if Settings.autoTeleport and distHome > Settings.entryTpDist + 80 then
         local tpTarget = homePos - toHome.Unit * Settings.entryTpDist
-        step("TP_OUTSIDE_BASE", fmtVec(tpTarget))
+        step("TP_OUTSIDE_BASE", fmtVec(tpTarget) .. " spd=" .. math.floor(mvSpeed))
         local okP, rP = cframeMoveTo(tpTarget + Vector3.new(0, 3, 0), {
-            maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40),
-            stopDist = 10, noclip = true,
+            maxTime = mvMaxTime, stopDist = 10, noclip = true, speed = mvSpeed, maxStep = mvStep,
         })
         step("TP_BASE_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40), stopDist = 10 })
+            local okP2, rP2 = progressiveTeleport(homePos, {
+                maxTime = mvMaxTime, stopDist = 10, speed = mvSpeed, maxStep = mvStep,
+            })
             step("TP_BASE_PROGRESSIVE", tostring(rP2))
-            if not okP2 then return false, "tp_base_failed:" .. tostring(rP2) end
+            if not okP2 then
+                restoreWalkSpeed(hum)
+                return false, "tp_base_failed:" .. tostring(rP2)
+            end
         end
-    elseif distHome > 400 then
-        local okN, rN, trN = runNoclipTo(homePos, { maxTime = math.clamp(distHome / (Settings.stepperSpeed or 600) * 1.5 + 5, 6, 40) })
+    elseif distHome > 180 then
+        local okN, rN, trN = runNoclipTo(homePos, {
+            maxTime = mvMaxTime, stopDist = 10, speed = mvSpeed, maxStep = mvStep,
+        })
         step("BASE_NOCLIP_RUN", tostring(rN) .. " trav=" .. math.floor(trN or 0))
     end
 
-    setNoclip(false); task.wait(0.15)
-    local speed = math.min(getRunSpeed(), 300)
+    root = getRootPart(); hum = getHumanoid()
+    if not root or not hum or hum.Health <= 0 then return false, "no_char_after_tp" end
+    if (homePos - root.Position).Magnitude <= 8 then
+        restoreWalkSpeed(hum)
+        step("ENTERED_BASE", "finalDist=" .. math.floor((homePos - root.Position).Magnitude))
+        return true, "ok"
+    end
+
+    setNoclip(false); task.wait(0.1)
+    local walkSpeed = Settings.adaptiveSpeed and math.clamp(mvSpeed, Settings.minNaturalSpeed or 48, Settings.maxSafeSpeed or 320) or math.min(getRunSpeed(), 300)
+    local remDist = (homePos - root.Position).Magnitude
+    local maxDur = math.clamp(remDist / math.max(walkSpeed, 1) * 2.0 + 3, 4, 12)
     State.standstill = false
     pcall(function()
         root.Anchored = false
-        hum.WalkSpeed = speed
+        hum.WalkSpeed = walkSpeed
         hum.AutoRotate = true
         hum.PlatformStand = false
     end)
-    local startT = tick(); local lastPos = root.Position; local stuck = 0; local maxDur = 8
-    step("ENTER_BASE_NATURAL", "from=" .. fmtVec(root.Position))
+
+    local startT = tick(); local lastPos = root.Position; local stuck = 0
+    local bestDist = remDist; local lastProgressT = startT
+    step("ENTER_BASE_NATURAL", string.format("d=%.0f spd=%.0f maxT=%.1f", remDist, walkSpeed, maxDur))
     while alive and (tick() - startT) < maxDur do
         local cur2 = root.Position; local dist = (homePos - cur2).Magnitude
         if dist < 8 then break end
+        if dist < bestDist - 1.5 then
+            bestDist = dist; lastProgressT = tick()
+        elseif (tick() - lastProgressT) > 2.0 then
+            -- v4.8: hentikan lebih cepat jika jalan tidak mendekat / bolak-balik
+            step("ENTER_BASE_STALLED", string.format("dist=%.0f best=%.0f", dist, bestDist))
+            break
+        end
         local dir = homePos - cur2
         local dirH = Vector3.new(dir.X, 0, dir.Z)
         if dirH.Magnitude > 0.1 then
-            pcall(function() hum.WalkSpeed = speed; hum:Move(dirH.Unit, false) end)
+            pcall(function() hum.WalkSpeed = walkSpeed; hum:Move(dirH.Unit, false) end)
         end
         if (cur2 - lastPos).Magnitude < 0.3 then
             stuck = stuck + 1
@@ -1512,7 +1651,8 @@ local function enterBaseNatural(homePos)
         else stuck = 0 end
         lastPos = cur2; task.wait(0.05)
     end
-    pcall(function() hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end)
+    pcall(function() hum:Move(Vector3.zero, false) end)
+    restoreWalkSpeed(hum)
     local finalDist = (homePos - root.Position).Magnitude
     step("ENTERED_BASE", "finalDist=" .. math.floor(finalDist))
     if finalDist > 150 then return false, "base_not_reached:" .. math.floor(finalDist) end
@@ -1657,7 +1797,8 @@ local function tryDropPickup(pack)
     end
     pcall(function()
         local hum = getHumanoid()
-        if hum then hum:Move(Vector3.zero, false); hum.WalkSpeed = 0 end
+        if hum then hum:Move(Vector3.zero, false) end
+        restoreWalkSpeed(hum)
     end)
     if pickedUp then step("PICKUP_SUCCESS", "metode=" .. pickupMethod); return true, "drop_pickup_ok_" .. pickupMethod end
     step("PICKUP_FAIL", "timeout=" .. Settings.dropPickupTimeout)
@@ -1667,8 +1808,9 @@ end
 -- ============================================================
 -- PLACE CURRENT CARRY
 -- ============================================================
-local function placeCurrentCarry(pack)
-    if Settings.useRemoteFarm then
+local function placeCurrentCarry(pack, opts)
+    opts = opts or {}
+    if Settings.useRemoteFarm and not opts.skipRemotePlace then
         local remotes = scanRemotes()
         if remotes.place and #remotes.place > 0 then
             step("REMOTE_PLACE_TRY", "pack=" .. tostring(pack and pack.Name or "nil") .. " pid=" .. tostring(getPackIdFromAttrs(pack) or "NIL!"))
@@ -1679,6 +1821,11 @@ local function placeCurrentCarry(pack)
                 local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
                 step("DELIVER_RESULT", tostring(rD))
                 if okD then
+                    if Settings.autoOpen then
+                        task.wait(0.5)
+                        local okO, rO = tryRemoteOpen()
+                        step("AUTO_OPEN", tostring(okO) .. "|" .. tostring(rO))
+                    end
                     step("COMPLETE_PLACE", "remote_" .. tostring(rD))
                     return true, "ok_place_remote_" .. tostring(rD)
                 end
@@ -1690,14 +1837,26 @@ local function placeCurrentCarry(pack)
     local homePos = getHomePos()
     if not homePos then step("PLACE_NO_HOME", "home nil"); return false, "no_home" end
     step("ENTER_BASE_FOR_PLACE", "home=" .. fmtVec(homePos))
-    local okB, rB = enterBaseNatural(homePos)
+    local okB, rB = enterBaseNatural(homePos, { rarity = opts.rarity })
     step("ENTER_BASE", tostring(rB))
     if not okB then
-        local okP, rP = cframeMoveTo(homePos, { maxTime = 20, stopDist = 8, noclip = true })
+        local fbPlan = planMissionSpeed(homePos, opts.rarity, true)
+        local fbSpeed = (fbPlan and fbPlan.speed) or (Settings.adaptiveSpeed and Settings.maxSafeSpeed or Settings.stepperSpeed)
+        local fbStep = (fbPlan and fbPlan.maxStep) or math.clamp(fbSpeed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+        local rNow = getRootPart()
+        local fbDist = rNow and (homePos - rNow.Position).Magnitude or 600
+        local okP, rP = cframeMoveTo(homePos, {
+            maxTime = math.clamp(fbDist / math.max(fbSpeed, 1) * 1.6 + 8, 10, 120),
+            stopDist = 8, noclip = true, speed = fbSpeed, maxStep = fbStep,
+        })
         step("BASE_TP_FALLBACK", tostring(rP))
         if not okP then return false, "base_fail:" .. tostring(rB) .. "_tp:" .. tostring(rP) end
     end
 
+    local shortSpeed = Settings.adaptiveSpeed and math.clamp(Settings.minNaturalSpeed or 48, 48, Settings.maxSafeSpeed or 320) or Settings.stepperSpeed
+    local shortStep = math.clamp(shortSpeed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+
+    step("PLACE_WAIT_PROMPT", "timeout=" .. tostring(Settings.placePromptTimeout or 6.0))
     local placePrompt = waitForPlacePrompt(Settings.placePromptTimeout or 6.0)
     if placePrompt then
         step("PLACE_TRIGGER", placePrompt.Name)
@@ -1709,7 +1868,7 @@ local function placeCurrentCarry(pack)
             if root and (root.Position - ppos).Magnitude > (maxD - 1.5) then
                 local dir = (ppos - root.Position)
                 local target = ppos - dir.Unit * math.max(2, maxD - 2)
-                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { maxTime = 5, stopDist = 1, noclip = true })
+                cframeMoveTo(Vector3.new(target.X, homePos.Y + 3, target.Z), { maxTime = 6, stopDist = 1, noclip = true, speed = shortSpeed, maxStep = shortStep })
             end
         end
         local fired, method = triggerPrompt(placePrompt, getRootPart())
@@ -1726,16 +1885,18 @@ local function placeCurrentCarry(pack)
             task.wait(0.2)
         end
         State.standstill = false
+        restoreWalkSpeed()
     else
         step("PLACE_NO_PROMPT", "coba finish pad")
         local pad, padDist = findFinishPad()
         if pad then
             step("FINISH_PAD_FOUND", pad.Name .. " dist=" .. math.floor(padDist or 0))
             State.standstill = false
-            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { maxTime = 6, stopDist = 3, noclip = true })
+            cframeMoveTo(pad.Position + Vector3.new(0, 3, 0), { maxTime = 8, stopDist = 3, noclip = true, speed = shortSpeed, maxStep = shortStep })
             State.standstill = true
             task.wait(Settings.placeFinishTimeout or 5.0)
             State.standstill = false
+            restoreWalkSpeed()
         else
             step("FINISH_PAD_NONE", "tidak ketemu")
         end
@@ -1789,6 +1950,11 @@ local function performStealFull()
             for _, c in ipairs(collectPacks()) do
                 if isModelWeldedToChar(c.obj, char, partsSet) then pack = c.obj; break end
             end
+            if not pack then
+                for _, d in ipairs(char:GetChildren()) do
+                    if (d:IsA("Model") or d:IsA("Tool")) and getPackIdFromAttrs(d) then pack = d; break end
+                end
+            end
         end
         return placeCurrentCarry(pack)
     end
@@ -1826,14 +1992,21 @@ local function performStealFull()
                     local okD, rD = verifyPackDeliveredSafe(pack, 2.0)
                     step("DELIVER_RESULT", tostring(rD))
                     if okD then
+                        if Settings.autoOpen then
+                            task.wait(0.5)
+                            local okO, rO = tryRemoteOpen()
+                            step("AUTO_OPEN", tostring(okO) .. "|" .. tostring(rO))
+                        end
                         State.activeTargetPath = nil
                         step("COMPLETE", "remote_direct_plot")
                         return true, "remote_steal_direct_" .. tostring(rD)
                     end
                 end
 
+                local triedRemotePlace = false
                 local remotes2 = scanRemotes()
                 if remotes2.place and #remotes2.place > 0 then
+                    triedRemotePlace = true
                     step("REMOTE_PLACE_TRY", "1-shot")
                     local okRP, rRP = tryRemotePlace(pack)
                     step("REMOTE_PLACE_RESULT", tostring(okRP) .. "|" .. tostring(rRP))
@@ -1854,7 +2027,7 @@ local function performStealFull()
                     end
                 end
                 step("REMOTE_PLACE_FALLBACK", "ke movement")
-                local okPlace, rPlace = placeCurrentCarry(pack)
+                local okPlace, rPlace = placeCurrentCarry(pack, { skipRemotePlace = triedRemotePlace, rarity = cand.info.rarity })
                 State.activeTargetPath = nil
                 if okPlace then return true, "remote_steal_mvplace_" .. tostring(rPlace) end
                 return false, rPlace
@@ -1893,12 +2066,12 @@ local function performStealFull()
         local tpPoint = standTarget - dirToPack * Settings.approachTpDist
         step("TP_APPROACH", fmtVec(tpPoint))
         local okP, rP = cframeMoveTo(tpPoint + Vector3.new(0, 3, 0), {
-            maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 5, 6, 40),
+            maxTime = math.clamp(distToPack / math.max(mvSpeed, 1) * 1.6 + 6, 8, 120),
             stopDist = 10, noclip = true, speed = mvSpeed, maxStep = mvStep,
         })
         step("TP_APPROACH_RESULT", tostring(rP))
         if not okP then
-            local okP2, rP2 = progressiveTeleport(standTarget, { maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 5, 6, 40), stopDist = 6, speed = mvSpeed, maxStep = mvStep })
+            local okP2, rP2 = progressiveTeleport(standTarget, { maxTime = math.clamp(distToPack / math.max(mvSpeed, 1) * 1.6 + 6, 8, 120), stopDist = 6, speed = mvSpeed, maxStep = mvStep })
             step("TP_APPROACH_PROGRESSIVE", tostring(rP2))
             if not okP2 then State.standstill = false; failedUntil[pack] = tick() + 10; State.activeTargetPath = nil; return false, "tp_approach_failed:" .. tostring(rP2) end
         end
@@ -1907,7 +2080,7 @@ local function performStealFull()
     if Settings.noclipApproach then
         step("APPROACH_CFRAME", "target=" .. fmtVec(standTarget))
         local okA, rA, trA = cframeMoveTo(standTarget, {
-            maxTime = math.clamp(distToPack / mvSpeed * 1.5 + 6, 6, 40),
+            maxTime = math.clamp(distToPack / math.max(mvSpeed, 1) * 1.6 + 6, 8, 120),
             stopDist = 3, noclip = true, speed = mvSpeed, maxStep = mvStep,
         })
         step("APPROACH_RESULT", tostring(rA) .. " trav=" .. math.floor(trA or 0))
@@ -1929,6 +2102,7 @@ local function performStealFull()
         return false, "no_prompt_no_remote"
     end
 
+    root = getRootPart(); if not root then State.standstill = false; return false, "no_root" end
     local distPromptNow = (root.Position - ppos).Magnitude
     if distPromptNow > (maxDist - 1) then
         local dirToP = (ppos - root.Position)
@@ -2005,7 +2179,10 @@ local function performStealFull()
                 local tpTarget = portalPos
                 if dirH.Magnitude > 0.1 then tpTarget = portalPos - dirH.Unit * 15 end
                 step("PORTAL_TP", portal.Name)
-                progressiveTeleport(tpTarget, { maxTime = 12, stopDist = 6 })
+                local pPlan = planMissionSpeed(tpTarget, cand.info.rarity, true)
+                local pSpeed = (pPlan and pPlan.speed) or (Settings.adaptiveSpeed and Settings.maxSafeSpeed or Settings.stepperSpeed)
+                local pStep = (pPlan and pPlan.maxStep) or math.clamp(pSpeed * (Settings.stepperInterval or 0.05) * 1.2, 4, Settings.stepperMaxStep or 60)
+                progressiveTeleport(tpTarget, { maxTime = 20, stopDist = 6, speed = pSpeed, maxStep = pStep })
                 task.wait(0.4)
             end
         end
@@ -2031,7 +2208,7 @@ local function performStealFull()
         end
     end
 
-    local okPlace, rPlace = placeCurrentCarry(pack)
+    local okPlace, rPlace = placeCurrentCarry(pack, { rarity = cand.info.rarity })
     State.activeTargetPath = nil
     if okPlace then return true, "ok_" .. tostring(method) .. "_" .. tostring(carryMethod) .. "_" .. tostring(rPlace) end
     return false, rPlace
@@ -2047,6 +2224,11 @@ task.spawn(function()
             State.busy = true; State.mode = "STEAL"
             local ok, a, b = pcall(performStealFull)
             State.busy = false
+            if not ok then
+                State.standstill = false
+                setNoclip(false)
+                restoreWalkSpeed()
+            end
             if ok then
                 State.lastReason = tostring(b or a)
                 sameFailCount = 0
@@ -2079,7 +2261,7 @@ end)
 -- ============================================================
 function env.YantoDebug()
     local lines = {}; local function add(s) lines[#lines + 1] = s end
-    add("== YantoHub Debug v4.7 ==")
+    add("== YantoHub Debug v4.8 ==")
     add(string.format("PlaceId %s | mode %s | busy %s | rarity=%s mode=%s unknownOK=%s", tostring(game.PlaceId), State.mode, tostring(State.busy), Settings.stealMin, tostring(Settings.rarityMode), tostring(Settings.unknownOK)))
     local st = State.lastStats or {}
     add(string.format("Find: cand=%d ok=%d own=%d rar=%d far=%d black=%d nopos=%d noprompt=%d cool=%d dis=%d norar=%d", st.cand or 0, st.ok or 0, st.own or 0, st.rar or 0, st.far or 0, st.black or 0, st.nopos or 0, st.noprompt or 0, st.cool or 0, st.dis or 0, st.norar or 0))
@@ -2092,8 +2274,13 @@ function env.YantoDebug()
     add("lastReason: " .. tostring(State.lastReason))
     add("lastServerReply: " .. tostring(State.lastServerReply))
     -- ★ v4.7: info penjaga terdekat
+    local humDbg = getHumanoid()
+    add(string.format("SpeedPlan: %s | WalkSpeed=%.0f origWS=%s", tostring(State.lastSpeedPlan), humDbg and humDbg.WalkSpeed or -1, tostring(State.origWalkSpeed or "-")))
     local gdbg = scanGuards(true)
     add(string.format("Guard: nearest=%s dist=%.0f spd=%.0f chase=%s total=%d", gdbg.nearest and gdbg.nearest.model.Name or "none", gdbg.nearest and gdbg.nearest.dist or -1, gdbg.nearest and gdbg.nearest.speed or 0, tostring(gdbg.nearest and gdbg.nearest.chasing or false), #gdbg.entries))
+    if #gdbg.entries == 0 and gdbg.otherHumanoids and #gdbg.otherHumanoids > 0 then
+        add("NearbyNPCs(<400): " .. table.concat(gdbg.otherHumanoids, ", "))
+    end
     add("TouchedSummary: " .. tostring(State.lastTouchedSummary))
 
     -- cek PackId pack yang sedang dibawa
@@ -2276,7 +2463,7 @@ do
     corner(win, 10); stroke(win, Theme.Outline, 0.2, 1)
     local titleBar = mk("Frame", { Name = "TitleBar", Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = Theme.Card, ZIndex = 6 }, win)
     corner(titleBar, 10); drag(titleBar, win)
-    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.7", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
+    mk("TextLabel", { Size = UDim2.new(1, -90, 1, 0), Position = UDim2.new(0, 12, 0, 0), BackgroundTransparency = 1, Text = "YantoHub v4.8", TextColor3 = Theme.Text, TextXAlignment = Enum.TextXAlignment.Left, TextScaled = true, ZIndex = 7 }, titleBar)
     local closeBtn = mk("TextButton", { Size = UDim2.new(0, 32, 0, 28), Position = UDim2.new(1, -38, 0, 7), BackgroundColor3 = Theme.Bad, Text = "X", TextColor3 = Color3.new(1, 1, 1), TextScaled = true, ZIndex = 7 }, titleBar)
     corner(closeBtn, 6)
     track(closeBtn.MouseButton1Click:Connect(function() win.Visible = false end))
@@ -2362,6 +2549,11 @@ do
         State.busy = true; State.mode = "STEAL"
         local ok, a, b = pcall(performStealFull)
         State.busy = false
+        if not ok then
+            State.standstill = false
+            setNoclip(false)
+            restoreWalkSpeed()
+        end
         State.lastReason = ok and tostring(b or a) or ("error:" .. tostring(a))
     end)
     addButton("ANALISIS DEBUG", Theme.Warn, function() env.YantoDebug() end)
@@ -2377,8 +2569,20 @@ do
         if r then Settings.homePos = r.Position; State.lastReason = "home_set" end
     end)
     addButton("KE HOME (NATURAL)", Theme.Ok, function()
+        if State.busy then State.lastReason = "busy_skip_home"; return end
         local h = getHomePos()
-        if h then enterBaseNatural(h); State.lastReason = "manual_home" end
+        if not h then State.lastReason = "no_home"; return end
+        State.busy = true; State.mode = "HOME"
+        local ok, a, b = pcall(enterBaseNatural, h)
+        State.busy = false
+        if not ok then
+            State.standstill = false
+            setNoclip(false)
+            restoreWalkSpeed()
+            State.lastReason = "home_err:" .. tostring(a)
+        else
+            State.lastReason = "manual_home:" .. tostring(b or a)
+        end
     end)
 
     do
@@ -2398,12 +2602,12 @@ do
         corner(dbgBox, 6)
         task.spawn(function()
             while alive do
-                if dbgBox and dbgBox.Parent then
+                if win.Visible and dbgBox and dbgBox.Parent then
                     local r = getRootPart()
                     local posTxt = r and fmtVec(r.Position) or "-"
-                    local g = scanGuards()
-                    local gTxt = g.nearest and string.format("%s@%.0f", g.nearest.model.Name, g.nearest.dist) or "none"
-                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n remote: farm=%s lastGood=%s\n reply: %s\n guard: %s\n pos: %s\n rarity: %s [%s] adaptive=%s", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(Settings.useRemoteFarm), tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace.Name or "-"), tostring(State.lastServerReply), gTxt, posTxt, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "min"), tostring(Settings.adaptiveSpeed))
+                    local gn = GuardState.nearest
+                    local gTxt = gn and string.format("%s@%.0f", gn.model.Name, gn.dist) or "none"
+                    dbgBox.Text = string.format("STEP: %s\n detail: %s\n reason: %s\n carry: %s|%s\n plan: %s\n remote: farm=%s S=%s P=%s\n reply: %s\n guard: %s\n pos: %s\n rarity: %s [%s] adaptive=%s", tostring(State.lastStep), tostring(State.lastStepDetail), tostring(State.lastReason), tostring(isCarryingPack()), tostring(State.lastCarryMethod), tostring(State.lastSpeedPlan), tostring(Settings.useRemoteFarm), tostring(remoteCache.lastGoodSteal and remoteCache.lastGoodSteal.Name or "-"), tostring(remoteCache.lastGoodPlace and remoteCache.lastGoodPlace.Name or "-"), tostring(State.lastServerReply), gTxt, posTxt, tostring(Settings.stealMin), string.upper(Settings.rarityMode or "min"), tostring(Settings.adaptiveSpeed))
                 end
                 task.wait(0.4)
             end
@@ -2416,8 +2620,8 @@ do
     corner(statusLbl, 6)
     task.spawn(function()
         while alive do
-            local mode = Settings.autoFarm and "FARM" or (Settings.autoSteal and "STEAL" or "IDLE")
-            State.mode = mode
+            local mode = State.busy and State.mode or (Settings.autoFarm and "FARM" or (Settings.autoSteal and "STEAL" or "IDLE"))
+            if not State.busy then State.mode = mode end
             local carry = isCarryingPack()
             statusLbl.Text = string.format("%s | %s | C:%s | R:%s", mode, tostring(State.lastStep or "-"), carry and "Y" or "N", Settings.useRemoteFarm and "ON" or "OFF")
             task.wait(0.3)
@@ -2437,8 +2641,10 @@ do
         if gui then pcall(function() gui:Destroy() end); gui = nil end
         State.busy = false
         State.standstill = false
+        pcall(setNoclip, false)
+        pcall(restoreWalkSpeed)
         State.noclipActive = false
     end
 end
 
-print("[YantoHub] v4.7 loaded (Adaptive Speed + Anti-Kick).")
+print("[YantoHub] v4.8 loaded (Base Return + Speed Planner Fix).")
