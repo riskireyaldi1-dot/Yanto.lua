@@ -1,9 +1,8 @@
---[[ YANTO HUB v6 GALAXY — Chop a Tree and Grow an Egg
-     Logic v5 FINAL (utuh) + UI Galaxy Edition (4 tab, drag, minimize)
+--[[ YANTO HUB v6.1 GALAXY — Chop a Tree and Grow an Egg
+     Logic v5 FINAL utuh + UI Galaxy Edition (4 tab) + Server Hop MAX 7
      Fitur: Smart Farm, Multi-Zone, Auto Swing (3 method), Auto Dodge,
-     Auto Train, Server Hopper (max 13), FPS Booster, Knockdown Safe,
-     Forest Curtain Wait, Collect Optimized
-     Eksekutor: Delta / Android & PC ]]
+     Auto Train, Server Hopper (max 7), FPS Booster, Knockdown Safe,
+     Forest Curtain Wait, Collect Optimized ]]
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -87,12 +86,12 @@ local isDodging = false
 local FPS_CAP = 30
 local savedSettings = {}
 
-local SERVER_HOP_MAX_PLAYERS = 13
+local SERVER_HOP_MAX_PLAYERS = 7   -- <<< diubah jadi 7
 local isHopping = false
 local KNOCKDOWN_WAIT = 2
 
 --================================================================
--- UTIL DASAR (harus paling awal biar tidak nil-call)
+-- UTIL DASAR
 --================================================================
 local function getObjectCFrame(obj)
     if not obj or not obj.Parent then return nil end
@@ -836,7 +835,7 @@ local function runAutoTrainLoop()
 end
 
 --================================================================
--- SERVER HOPPER (MAX 13)
+-- SERVER HOPPER (MAX 7)
 --================================================================
 local function getServerList()
     local placeId = game.PlaceId
@@ -1162,8 +1161,7 @@ local function runUpgradeTrainerLoop()
 end
 
 --================================================================
--- UI — YANTOHUB GALAXY EDITION
--- (hanya visual + wiring ke logic di atas; logic tidak diubah)
+-- UI — YANTOHUB GALAXY EDITION (v6.1, dipastikan render)
 --================================================================
 local PARENT
 do
@@ -1176,8 +1174,10 @@ do
     end
 end
 pcall(function()
-    local old = PARENT:FindFirstChild("YantoHubGalaxy")
-    if old then old:Destroy() end
+    for _, nm in ipairs({ "YantoHubGalaxy", "YantoChopHubGui" }) do
+        local old = PARENT:FindFirstChild(nm)
+        if old then old:Destroy() end
+    end
 end)
 
 local GC = {
@@ -1213,7 +1213,6 @@ local uiConns = {}
 local uiAlive = true
 local function u(c) uiConns[#uiConns + 1] = c return c end
 
--- State mirror untuk UI
 local OPT = {
     smartFarm = false, autoChop = false, collectFruit = false,
     equipBest = false, upgradeBase = false, upgradeTrainer = false,
@@ -1241,7 +1240,6 @@ local function setOpt(key, val)
     pcall(refreshStatus)
 end
 
--- Wiring UI -> logic asli
 OPT_HANDLERS.smartFarm = function(v) smartFarmEnabled = v; if v and not isRunningSmartFarm then task.spawn(runSmartFarmLoop) end end
 OPT_HANDLERS.autoChop = function(v) autoTreeEnabled = v; if v and not isRunningAutoTree then task.spawn(runAutoTreeLoop) end end
 OPT_HANDLERS.collectFruit = function(v) collectFruitEnabled = v; if v and not isRunningCollectFruit then task.spawn(runCollectFruitLoop) end end
@@ -1256,19 +1254,17 @@ OPT_HANDLERS.zoneStart = function(v) selectedZoneStart = v; lastChoppedTree = ni
 OPT_HANDLERS.zoneEnd = function(v) selectedZoneEnd = v end
 OPT_HANDLERS.collectZone = function(v) selectedCollectZone = v end
 
---========== SCREEN GUI ==========
+-- ScreenGui
 local Gui = new("ScreenGui", {
     Name = "YantoHubGalaxy", ResetOnSpawn = false, IgnoreGuiInset = true,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999,
 })
-if not pcall(function() Gui.Parent = PARENT end) then
-    Gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-end
+Gui.Parent = PARENT
 
 local cam = Workspace.CurrentCamera
 local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
 local W = math.clamp(vp.X - 24, 300, 440)
-local H = math.clamp(vp.Y - 24, 300, 400)
+local H = math.clamp(vp.Y - 24, 300, 420)
 
 local Main = new("Frame", {
     Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1280,7 +1276,7 @@ corner(Main, 16)
 stroke(Main, GC.line, 1.2, 0.35)
 local scaleUI = new("UIScale", { Scale = 0.92 }, Main)
 
---========== GALAXY LAYER ==========
+-- Galaxy layer
 local Galaxy = new("Frame", {
     Name = "Galaxy", Size = UDim2.fromScale(1, 1),
     BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 1,
@@ -1330,14 +1326,14 @@ for _ = 1, 48 do
         Enum.EasingDirection.InOut, -1, true), { BackgroundTransparency = 0.95 }):Play()
 end
 
---========== HEADER ==========
+-- Header
 local Header = new("Frame", {
     Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, ZIndex = 5,
 }, Main)
 new("TextLabel", {
     BackgroundTransparency = 1, Position = UDim2.new(0, 14, 0, 0),
-    Size = UDim2.new(1, -70, 1, 0), Font = Enum.Font.GothamBold, TextSize = 16,
-    Text = "✦ YantoHub — Galaxy Edition", TextColor3 = GC.neon,
+    Size = UDim2.new(1, -70, 1, 0), Font = Enum.Font.GothamBold, TextSize = 15,
+    Text = "✦ YantoHub Galaxy v6.1", TextColor3 = GC.neon,
     TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 6,
 }, Header)
 
@@ -1373,7 +1369,7 @@ end
 u(MinBtn.Activated:Connect(function() showMain(false) end))
 u(Mini.Activated:Connect(function() showMain(true) end))
 
---========== DRAG PANEL ==========
+-- Drag
 do
     local dragging, dStart, sPos = false, nil, nil
     u(Header.InputBegan:Connect(function(i)
@@ -1396,7 +1392,7 @@ do
     end))
 end
 
---========== TAB & PAGES ==========
+-- Tabs & pages
 local TabBar = new("Frame", {
     Position = UDim2.new(0, 8, 0, 46), Size = UDim2.new(1, -16, 0, 34),
     BackgroundTransparency = 1, ZIndex = 5,
@@ -1430,7 +1426,9 @@ local function selectTab(name)
         local on = (n == name)
         tw(b, 0.15, { BackgroundTransparency = on and 0.35 or 0.7 })
         b.TextColor3 = on and GC.neon or GC.sub
-        b.UIStroke.Transparency = on and 0.1 or 0.7
+        if b:FindFirstChildOfClass("UIStroke") then
+            b:FindFirstChildOfClass("UIStroke").Transparency = on and 0.1 or 0.7
+        end
     end
 end
 local function makeTab(name, icon, order)
@@ -1454,7 +1452,7 @@ makeTab("Farming", "🌲", 2)
 makeTab("Collection", "🍎", 3)
 makeTab("Settings", "⚙️", 4)
 
---========== KOMPONEN ==========
+-- Komponen
 local function Section(page, text)
     new("TextLabel", {
         Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = text:upper(),
@@ -1657,7 +1655,7 @@ local function Button(page, label, callback)
     return b
 end
 
---========== TAB: MAIN ==========
+-- TAB MAIN
 Section(PMain, "Status Fitur")
 local chipsFrame = new("Frame", {
     Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
@@ -1724,7 +1722,7 @@ refreshStatus = function()
         homeStr, trainStr, tostring(autoSwingActivated))
 end
 
---========== TAB: FARMING ==========
+-- TAB FARMING
 Section(PFarm, "Zone & Kecepatan")
 Dropdown(PFarm, "Zone Start", "zoneStart", ZONE_LIST, "Zone1")
 Dropdown(PFarm, "Zone End", "zoneEnd", ZONE_LIST, "Zone1")
@@ -1735,7 +1733,7 @@ Toggle(PFarm, "Equip Best Pets", "equipBest")
 Toggle(PFarm, "Upgrade Base", "upgradeBase")
 Toggle(PFarm, "Upgrade Trainer", "upgradeTrainer")
 
---========== TAB: COLLECTION ==========
+-- TAB COLLECTION
 Section(PColl, "Buah")
 Dropdown(PColl, "Collect Zone", "collectZone", ZONE_LIST, "Zone1")
 Toggle(PColl, "Collect Fruit", "collectFruit")
@@ -1744,12 +1742,12 @@ Section(PColl, "Training & Defense")
 Toggle(PColl, "Auto Train (Strength)", "autoTrain")
 Toggle(PColl, "Auto Dodge PvP", "autoDodge")
 
---========== TAB: SETTINGS ==========
+-- TAB SETTINGS
 Section(PSet, "Performa")
 Toggle(PSet, "FPS Boost (Anti Panas)", "fps")
 
-Section(PSet, "Server")
-Button(PSet, "🌐 Hop Server (≤13 Players)", function() hopToBestServer() end)
+Section(PSet, "Server (Max 7 Player)")
+Button(PSet, "🌐 Hop Server (≤7 Players)", function() hopToBestServer() end)
 
 Section(PSet, "Umum")
 Button(PSet, "Matikan Semua Fitur", function()
@@ -1769,11 +1767,11 @@ unload.BackgroundColor3 = GC.bad
 stroke(unload, GC.bad, 1, 0.3)
 new("TextLabel", {
     Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
-    Text = "YantoHub Galaxy Edition v6\nGeser header untuk memindahkan panel",
+    Text = "YantoHub Galaxy v6.1\nGeser header untuk memindahkan panel",
     Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = GC.sub, TextWrapped = true, ZIndex = 6,
 }, PSet)
 
---========== START UI ==========
+-- Start UI
 refreshStatus()
 task.spawn(function()
     while uiAlive do
@@ -1785,7 +1783,7 @@ selectTab("Main")
 tw(scaleUI, 0.25, { Scale = 1 })
 
 --================================================================
--- CLEANUP (re-execute aman)
+-- CLEANUP
 --================================================================
 env.__YantoChopCleanup = function()
     alive = false
@@ -1800,4 +1798,4 @@ env.__YantoChopCleanup = function()
     pcall(function() Gui:Destroy() end)
 end
 
-print("[YantoChopHub v6 GALAXY] Ready. Smart Farm + Swing + Dodge + Train + Hopper + FPS Boost.")
+print("[YantoChopHub v6.1 GALAXY] Ready. Server hop max 7 players. UI Galaxy loaded.")
