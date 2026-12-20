@@ -1,1801 +1,1126 @@
---[[ YANTO HUB v6.1 GALAXY — Chop a Tree and Grow an Egg
-     Logic v5 FINAL utuh + UI Galaxy Edition (4 tab) + Server Hop MAX 7
-     Fitur: Smart Farm, Multi-Zone, Auto Swing (3 method), Auto Dodge,
-     Auto Train, Server Hopper (max 7), FPS Booster, Knockdown Safe,
-     Forest Curtain Wait, Collect Optimized ]]
+--[[ YANTO HUB v8.0 META — FINAL CLEAN BUILD
+     Chop a Tree and Grow an Egg
+     Line Guard (bonk resmi) | Chop Farm | Auto Hop + Auto Execute
+     Config folder YantoHub/ | Anti-AFK | Auto Feed | Redeem Kode | FPS Boost
+     100% JALAN KAKI (Humanoid:MoveTo). NOL teleport/speed/fly/lock.
+     AKUN ALT SAJA. ]]
 
 local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Workspace = game:GetService("Workspace")
-local TweenService = game:GetService("TweenService")
-local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local RS = game:GetService("ReplicatedStorage")
+local WS = game:GetService("Workspace")
+local TS = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
-local Stats = game:GetService("Stats")
-local HttpService = game:GetService("HttpService")
-local TeleportService = game:GetService("TeleportService")
-local LocalPlayer = Players.LocalPlayer
+local Http = game:GetService("HttpService")
+local Teleport = game:GetService("TeleportService")
+local VU = game:GetService("VirtualUser")
+local LP = Players.LocalPlayer
 
 local env = (getgenv and getgenv()) or _G
-if env.__YantoChopCleanup then pcall(env.__YantoChopCleanup) end
+if env.__YantoHubCleanup then pcall(env.__YantoHubCleanup) end
+
 local alive = true
 local conns = {}
-local function track(c) table.insert(conns, c) return c end
+local function track(c) conns[#conns+1] = c return c end
+local function rand(a, b) return a + math.random() * (b - a) end
 
---================================================================
--- KONSTANTA
---================================================================
-local ZONE_LIST = {}
-for i = 1, 25 do ZONE_LIST[#ZONE_LIST + 1] = "Zone" .. tostring(i) end
+--================ CONFIG FOLDER ================
+local HUB_FOLDER = "YantoHub"
+local CONFIG_PATH = "YantoHub/config.json"
+local FLAT_PATH = "YantoHubConfig.json"
+local SCRIPT_FILE = "YantoHub.lua"
 
-local selectedZoneStart = "Zone1"
-local selectedZoneEnd = "Zone1"
-local selectedCollectZone = "Zone1"
+local hasFile = (type(writefile) == "function") and (type(readfile) == "function")
+local hasFolder = (type(makefolder) == "function") and (type(isfolder) == "function")
+local function fileExists(p)
+    if type(isfile) == "function" then
+        local ok, r = pcall(isfile, p)
+        if ok then return r end
+    end
+    return false
+end
 
-local smartFarmEnabled = false
-local autoTreeEnabled = false
-local collectFruitEnabled = false
-local equipBestEnabled = false
-local upgradeBaseEnabled = false
-local upgradeTrainerEnabled = false
-local autoDodgeEnabled = false
-local fpsBoosterEnabled = false
-local autoTrainEnabled = false
+local folderOK = false
+if hasFolder then
+    pcall(function()
+        if not isfolder(HUB_FOLDER) then makefolder(HUB_FOLDER) end
+        folderOK = isfolder(HUB_FOLDER)
+    end)
+end
 
-local isRunningSmartFarm = false
-local isRunningAutoTree = false
-local isRunningCollectFruit = false
-local isRunningEquipBest = false
-local isRunningUpgradeBase = false
-local isRunningUpgradeTrainer = false
-local isRunningAutoDodge = false
-local isRunningAutoTrain = false
+local ZONES = {}
+for i = 1, 25 do ZONES[#ZONES+1] = "Zone" .. i end
 
-local lastChoppedTree = nil
-local currentFarmZoneIndex = 1
-local autoSwingActivated = false
+local OPT = {
+    lineGuard = false,
+    chopFarm = false,
+    bonkAll = false,
+    autoFeed = false,
+    antiAfk = true,
+    autoHop = false,
+    fps = false,
+    guardRadius = 15,
+    skipPct = 30,
+    hopBelow = 3,
+    hopMin = 6,
+    hopMax = 15,
+    chopStart = 1,
+    chopEnd = 3,
+}
+
+local GUARD_POS = nil
 local HOME_POS = nil
-local TRAINING_POS = nil
-
-local TWEEN_SPEED = 100
-local LOOP_DELAY = 0.3
-local PROMPT_RADIUS = 7
 local RETURN_POS = Vector3.new(70, 3, 2)
-local EQUIP_BEST_DELAY = 1.5
-local UPGRADE_BASE_DELAY = 1.5
-local UPGRADE_TRAINER_DELAY = 1.5
-local ZONE1_FRUIT_NAME = "Apple"
-local ARRIVE_DIST = 1
-local MIN_MOVE_TIME = 0.08
-local MAX_FRUITS_PER_TRIP = 5
-local HOLD_PROMPT_FAST = 0.4
-local HOLD_PROMPT_SLOW = 0.8
-local BATCH_COLLECT_RADIUS = 15
-local FRUIT_RECHECK_DELAY = 0.2
-local SWING_INTERVAL = 0.35
-local SWING_METHOD = 3
-
-local DODGE_DISTANCE = 25
-local DODGE_COOLDOWN = 3
-local HEALTH_DROP_THRESHOLD = 15
-local ENEMY_DETECT_RADIUS = 12
-local lastDodgeTime = 0
-local lastHealth = 100
-local isDodging = false
-
-local FPS_CAP = 30
-local savedSettings = {}
-
-local SERVER_HOP_MAX_PLAYERS = 7   -- <<< diubah jadi 7
+local runLG, runCF, runAF, runHW = false, false, false, false
 local isHopping = false
-local KNOCKDOWN_WAIT = 2
+local nextRest = 0
+local restUntil = 0
+local savedFx = {}
+local lastSave = 0
 
---================================================================
--- UTIL DASAR
---================================================================
-local function getObjectCFrame(obj)
-    if not obj or not obj.Parent then return nil end
-    if obj:IsA("BasePart") then
-        return obj.CFrame
-    elseif obj:IsA("Model") then
-        local root = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart")
-        if root and root:IsA("BasePart") then return root.CFrame end
-        local ok, pivot = pcall(function() return obj:GetPivot() end)
-        if ok and pivot then return pivot end
-        local part = obj:FindFirstChildWhichIsA("BasePart", true)
-        if part then return part.CFrame end
-    else
-        local part = obj:FindFirstChildWhichIsA("BasePart", true)
-        if part then return part.CFrame end
-    end
-    return nil
-end
-
-local function getCharacterParts()
-    local char = LocalPlayer.Character
-    if not char then return nil, nil, nil end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    local root = char:FindFirstChild("HumanoidRootPart")
-    if not hum or not root or hum.Health <= 0 then return nil, nil, nil end
-    return char, hum, root
-end
-
---================================================================
--- LOCK KARAKTER
---================================================================
-local lock = { count = 0, parts = {}, conn = nil, hum = nil, prevPS = false }
-
-local function lockCharacter()
-    lock.count = lock.count + 1
-    if lock.count > 1 then return end
-    local char, hum = getCharacterParts()
-    if not char then return end
-    lock.hum = hum
-    lock.prevPS = hum.PlatformStand
-    hum.PlatformStand = true
-    lock.parts = {}
-    for _, d in ipairs(char:GetDescendants()) do
-        if d:IsA("BasePart") and d.CanCollide then lock.parts[d] = true end
-    end
-    lock.conn = RunService.Stepped:Connect(function()
-        for p in pairs(lock.parts) do
-            if p.Parent then p.CanCollide = false end
+local function saveConfig()
+    if not hasFile then return end
+    pcall(function()
+        local d = {}
+        for k, v in pairs(OPT) do d[k] = v end
+        if GUARD_POS then
+            d.gp = { X = GUARD_POS.X, Y = GUARD_POS.Y, Z = GUARD_POS.Z }
         end
+        local raw = Http:JSONEncode(d)
+        if folderOK then writefile(CONFIG_PATH, raw)
+        else writefile(FLAT_PATH, raw) end
     end)
+    lastSave = os.time()
 end
 
-local function unlockCharacter()
-    lock.count = math.max(0, lock.count - 1)
-    if lock.count > 0 then return end
-    if lock.conn then lock.conn:Disconnect(); lock.conn = nil end
-    for p in pairs(lock.parts) do
-        if p.Parent then p.CanCollide = true end
-    end
-    lock.parts = {}
-    if lock.hum and lock.hum.Parent then lock.hum.PlatformStand = lock.prevPS end
-    lock.hum = nil
-end
-
---================================================================
--- FPS BOOSTER
---================================================================
-local function enableFPSBooster()
+local function loadConfig()
+    if not hasFile then return end
     pcall(function()
-        savedSettings.Brightness = Lighting.Brightness
-        savedSettings.Ambient = Lighting.Ambient
-        savedSettings.OutdoorAmbient = Lighting.OutdoorAmbient
-        savedSettings.FogEnd = Lighting.FogEnd
-        savedSettings.GlobalShadows = Lighting.GlobalShadows
-        savedSettings.ShadowSoftness = Lighting.ShadowSoftness
-    end)
-    if type(setfpscap) == "function" then setfpscap(FPS_CAP) end
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.ShadowSoftness = 0
-        Lighting.Brightness = 2
-        Lighting.Ambient = Color3.fromRGB(150, 150, 150)
-        Lighting.OutdoorAmbient = Color3.fromRGB(150, 150, 150)
-        Lighting.FogEnd = 100000
-    end)
-    pcall(function()
-        savedSettings.Effects = {}
-        for _, eff in ipairs(Lighting:GetChildren()) do
-            if eff:IsA("PostEffect") then
-                savedSettings.Effects[eff] = eff.Enabled
-                eff.Enabled = false
-            end
-        end
-        local cam = Workspace.CurrentCamera
-        if cam then
-            for _, eff in ipairs(cam:GetChildren()) do
-                if eff:IsA("PostEffect") then
-                    savedSettings.Effects[eff] = eff.Enabled
-                    eff.Enabled = false
-                end
-            end
-        end
-    end)
-    pcall(function()
-        for i = 1, 10 do Stats.PerformanceStats.Graphics:Decrement() end
-    end)
-    pcall(function()
-        savedSettings.Particles = {}
-        for _, desc in ipairs(Workspace:GetDescendants()) do
-            if desc:IsA("ParticleEmitter") or desc:IsA("Fire")
-                or desc:IsA("Smoke") or desc:IsA("Sparkles") then
-                savedSettings.Particles[desc] = desc.Enabled
-                desc.Enabled = false
-            end
-        end
-        track(Workspace.DescendantAdded:Connect(function(d)
-            if not fpsBoosterEnabled then return end
-            if d:IsA("ParticleEmitter") or d:IsA("Fire")
-                or d:IsA("Smoke") or d:IsA("Sparkles") then
-                task.defer(function() if d.Parent then d.Enabled = false end end)
-            end
-        end))
-    end)
-end
-
-local function disableFPSBooster()
-    if type(setfpscap) == "function" then setfpscap(0) end
-    pcall(function()
-        if savedSettings.Brightness then Lighting.Brightness = savedSettings.Brightness end
-        if savedSettings.Ambient then Lighting.Ambient = savedSettings.Ambient end
-        if savedSettings.OutdoorAmbient then Lighting.OutdoorAmbient = savedSettings.OutdoorAmbient end
-        if savedSettings.GlobalShadows ~= nil then Lighting.GlobalShadows = savedSettings.GlobalShadows end
-        if savedSettings.ShadowSoftness then Lighting.ShadowSoftness = savedSettings.ShadowSoftness end
-        if savedSettings.FogEnd then Lighting.FogEnd = savedSettings.FogEnd end
-    end)
-    pcall(function()
-        if savedSettings.Effects then
-            for eff, was in pairs(savedSettings.Effects) do
-                if eff.Parent then eff.Enabled = was end
-            end
-        end
-    end)
-    pcall(function()
-        if savedSettings.Particles then
-            for part, was in pairs(savedSettings.Particles) do
-                if part.Parent then part.Enabled = was end
-            end
-        end
-    end)
-    pcall(function()
-        for i = 1, 10 do Stats.PerformanceStats.Graphics:Increment() end
-    end)
-    savedSettings = {}
-end
-
---================================================================
--- AUTO SWING (3 METHOD)
---================================================================
-local function getEquippedTool()
-    local char = LocalPlayer.Character
-    if not char then return nil end
-    for _, item in ipairs(char:GetChildren()) do
-        if item:IsA("Tool") then return item end
-    end
-    return nil
-end
-
-local function activateGameAutoSwing()
-    if autoSwingActivated then return true end
-    local char = LocalPlayer.Character
-    if not char then return false end
-    for _, desc in ipairs(Workspace:GetDescendants()) do
-        if desc:IsA("ProximityPrompt") then
-            local combined = string.lower((desc.ObjectText or "") .. " " .. (desc.ActionText or ""))
-            if combined:find("ayun") or combined:find("swing") or combined:find("otomatis")
-                or combined:find("auto") or combined:find("mulai") or combined:find("start") then
-                pcall(function()
-                    if type(fireproximityprompt) == "function" then
-                        fireproximityprompt(desc)
-                    else
-                        desc:InputHoldBegin(); task.wait(0.1); desc:InputHoldEnd()
-                    end
-                end)
-                autoSwingActivated = true
-                return true
-            end
-        end
-    end
-    return false
-end
-
-local function swingToolActivate()
-    local tool = getEquippedTool()
-    if tool then
-        pcall(function() tool:Activate() end)
-        return true
-    end
-    return false
-end
-
-local function performSwing()
-    if SWING_METHOD == 1 then
-        if not autoSwingActivated then activateGameAutoSwing() end
-    elseif SWING_METHOD == 2 then
-        swingToolActivate()
-    elseif SWING_METHOD == 3 then
-        if not autoSwingActivated then activateGameAutoSwing() end
-        swingToolActivate()
-    end
-end
-
---================================================================
--- KNOCKDOWN SAFE
---================================================================
-local function waitForStandUp()
-    local char, hum, root = getCharacterParts()
-    if not hum then return end
-    local waitTime = 0
-    while alive and waitTime < KNOCKDOWN_WAIT do
-        char, hum, root = getCharacterParts()
-        if not hum then break end
-        if hum.FloorMaterial == Enum.Material.Air and root then
-            task.wait(0.2)
-            waitTime = waitTime + 0.2
+        local p = nil
+        if folderOK and fileExists(CONFIG_PATH) then
+            p = CONFIG_PATH
+        elseif fileExists(FLAT_PATH) then
+            p = FLAT_PATH
         else
-            break
+            return
         end
+        local ok, d = pcall(function() return Http:JSONDecode(readfile(p)) end)
+        if not ok or type(d) ~= "table" then return end
+        for k in pairs(OPT) do
+            if d[k] ~= nil then OPT[k] = d[k] end
+        end
+        if type(d.gp) == "table" and d.gp.X then
+            GUARD_POS = Vector3.new(d.gp.X, d.gp.Y, d.gp.Z)
+        end
+        if p == FLAT_PATH and folderOK then
+            pcall(function()
+                writefile(CONFIG_PATH, readfile(FLAT_PATH))
+                if type(delfile) == "function" then delfile(FLAT_PATH) end
+            end)
+        end
+    end)
+end
+loadConfig()
+
+--================ UTIL ================
+local function cfOf(o)
+    if not o or not o.Parent then return nil end
+    if o:IsA("BasePart") then return o.CFrame end
+    if o:IsA("Model") then
+        local r = o.PrimaryPart or o:FindFirstChild("HumanoidRootPart")
+        if r and r:IsA("BasePart") then return r.CFrame end
+        local ok, pv = pcall(function() return o:GetPivot() end)
+        if ok and pv then return pv end
     end
-    task.wait(0.3)
+    local p = o:FindFirstChildWhichIsA("BasePart", true)
+    if p then return p.CFrame end
+    return nil
 end
 
---================================================================
--- FOREST CURTAIN
---================================================================
-local function isForestCurtainActive()
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if not lobby then return false end
-    for _, child in ipairs(lobby:GetChildren()) do
-        local lower = string.lower(child.Name)
-        if lower:find("curtain") or lower:find("barrier") or lower:find("forest") then
-            if child:IsA("Model") or child:IsA("BasePart") then
-                local cf = getObjectCFrame(child)
-                if cf then
-                    local _, _, myRoot = getCharacterParts()
-                    if myRoot and (cf.Position - myRoot.Position).Magnitude < 20 then
-                        return true
-                    end
-                end
-            end
-        end
-    end
-    return false
+local function parts()
+    local c = LP.Character
+    if not c then return nil, nil, nil end
+    local h = c:FindFirstChildOfClass("Humanoid")
+    local r = c:FindFirstChild("HumanoidRootPart")
+    if not h or not r or h.Health <= 0 then return nil, nil, nil end
+    return c, h, r
 end
 
-local function waitForestCurtain()
-    local waitTime = 0
-    while alive and isForestCurtainActive() and waitTime < 30 do
-        task.wait(1)
-        waitTime = waitTime + 1
-    end
-end
-
---================================================================
--- DETECT POSISI
---================================================================
-local function detectHomePosition()
-    local searchPaths = {
-        {"Lobby","Home"},{"Lobby","Base"},{"Lobby","Spawn"},{"Lobby","Plot"},
-        {"Lobby","PlayerPlot"},{"Lobby","EggStands"},{"Lobby","Pen"},
-        {"Home"},{"Base"},{"Spawn"},
-    }
-    for _, pathParts in ipairs(searchPaths) do
-        local obj = Workspace
-        for _, partName in ipairs(pathParts) do
-            obj = obj and obj:FindFirstChild(partName)
-        end
-        if obj then
-            local cf = getObjectCFrame(obj)
-            if cf then return cf.Position end
-        end
-    end
-    local lobby = Workspace:FindFirstChild("Lobby")
+local function detectHome()
+    local lobby = WS:FindFirstChild("Lobby")
     if lobby then
-        for _, child in ipairs(lobby:GetChildren()) do
-            local lower = string.lower(child.Name)
-            if lower:find("home") or lower:find("plot") or lower:find("base")
-                or lower:find("spawn") or lower:find("egg") or lower:find("pen") then
-                local cf = getObjectCFrame(child)
+        for _, ch in ipairs(lobby:GetChildren()) do
+            local ln = ch.Name:lower()
+            if ln:find("home") or ln:find("plot") or ln:find("base")
+                or ln:find("spawn") or ln:find("egg") then
+                local cf = cfOf(ch)
                 if cf then return cf.Position end
             end
+        end
+    end
+    for _, n in ipairs({ "Home", "Base", "Spawn" }) do
+        local o = WS:FindFirstChild(n)
+        if o then
+            local cf = cfOf(o)
+            if cf then return cf.Position end
         end
     end
     return RETURN_POS
 end
 
-local function detectTrainingPad()
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if not lobby then return nil end
-    for _, child in ipairs(lobby:GetChildren()) do
-        local lower = string.lower(child.Name)
-        if lower:find("train") or lower:find("barrel") or lower:find("stump")
-            or lower:find("pelatih") or lower:find("pad") then
-            local cf = getObjectCFrame(child)
-            if cf then return cf.Position end
+local function detectGuard()
+    local _, _, r = parts()
+    if r then return r.Position end
+    return HOME_POS or RETURN_POS
+end
+HOME_POS = detectHome()
+
+--================ GERAK NORMAL ================
+local function walkTo(pos, timeout)
+    timeout = timeout or 12
+    local _, h, r = parts()
+    if not h or not pos then return false end
+    if (r.Position - pos).Magnitude <= 4 then return true end
+    h:MoveTo(pos)
+    local reached = false
+    local cn = h.MoveToFinished:Connect(function(d)
+        if d then reached = true end
+    end)
+    local el, lc, lp, st = 0, 0, r.Position, 0
+    while alive and el < timeout and not reached do
+        task.wait(0.25)
+        el = el + 0.25
+        local _, h2, r2 = parts()
+        if not h2 or not r2 then
+            break
+        end
+        if (r2.Position - pos).Magnitude <= 4 then
+            reached = true
+            break
+        end
+        if el - lc >= 1 then
+            if (r2.Position - lp).Magnitude < 1 then
+                st = st + 1
+                if st >= 4 then break end
+                h2:MoveTo(pos)
+            else
+                st = 0
+            end
+            lc = el
+            lp = r2.Position
         end
     end
-    for _, desc in ipairs(lobby:GetDescendants()) do
-        if desc:IsA("ProximityPrompt") then
-            local combined = string.lower((desc.ObjectText or "") .. " " .. (desc.ActionText or ""))
-            if combined:find("train") or combined:find("pelatih") or combined:find("strength")
-                or combined:find("kekuatan") or combined:find("tingkat") then
-                local wp = nil
-                if desc.Adornee and desc.Adornee:IsA("BasePart") then
-                    wp = desc.Adornee.Position
-                elseif desc.Parent and desc.Parent:IsA("BasePart") then
-                    wp = desc.Parent.Position
-                end
-                if wp then return wp end
+    if cn then cn:Disconnect() end
+    return reached
+end
+
+local function walkToTarget(root, limit, timeout)
+    local _, h, my = parts()
+    if not h or not root or not root.Parent then return false end
+    h:MoveTo(root.Position)
+    local reached = false
+    local cn = h.MoveToFinished:Connect(function(d)
+        if d then reached = true end
+    end)
+    local el, lc, lp, st = 0, 0, my.Position, 0
+    while alive and el < (timeout or 6) and not reached do
+        task.wait(0.25)
+        el = el + 0.25
+        local _, h2, r2 = parts()
+        if not h2 or not r2 or not root.Parent then
+            break
+        end
+        if GUARD_POS and (root.Position - GUARD_POS).Magnitude > limit then
+            break
+        end
+        if (r2.Position - root.Position).Magnitude <= 6 then
+            reached = true
+            break
+        end
+        if el - lc >= 1 then
+            if (r2.Position - lp).Magnitude < 1 then
+                st = st + 1
+                if st >= 3 then break end
+            else
+                st = 0
+            end
+            lc = el
+            lp = r2.Position
+            h2:MoveTo(root.Position)
+        end
+    end
+    if cn then cn:Disconnect() end
+    return reached
+end
+
+--================ BUAH & CARRIER ================
+local function gfRoot() return WS:FindFirstChild("GroundFruits") end
+
+local function fruitsNear(ref, radius)
+    local gf = gfRoot()
+    if not gf or not ref then return {} end
+    local out = {}
+    for _, ch in ipairs(gf:GetChildren()) do
+        if ch:IsA("Model") or ch:IsA("BasePart") then
+            local cf = cfOf(ch)
+            if cf and (cf.Position - ref).Magnitude <= radius then
+                out[#out+1] = { model = ch, pos = cf.Position, dist = (cf.Position - ref).Magnitude }
             end
         end
     end
-    return nil
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
 end
 
---================================================================
--- VALIDASI MODEL POHON
---================================================================
-local function getHitboxPart(model)
-    if not model or not model.Parent or not model:IsA("Model") then return nil end
-    local hitbox = model:FindFirstChild("Hitbox")
-    if hitbox and hitbox:IsA("BasePart") and hitbox.Parent == model then return hitbox end
-    return nil
-end
-
-local function getModelTargetCFrame(obj)
-    if not obj or not obj.Parent then return nil end
-    local baseCF = nil
-    local hitbox = obj:IsA("Model") and getHitboxPart(obj) or nil
-    if hitbox then baseCF = hitbox.CFrame else baseCF = getObjectCFrame(obj) end
-    if not baseCF then return nil end
-    return baseCF * CFrame.new(0, 3, 4)
-end
-
-local function getTreesFolder(zoneName)
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if not lobby then return nil end
-    local treeZones = lobby:FindFirstChild("TreeZones")
-    if not treeZones then return nil end
-    local zoneFolder = treeZones:FindFirstChild(zoneName)
-    if not zoneFolder then return nil end
-    return zoneFolder:FindFirstChild("Trees")
-end
-
-local function isValidTreeModel(item, zoneName)
-    if not item or not item.Parent then return false end
-    if not item:IsA("Model") then return false end
-    if not getHitboxPart(item) then return false end
-    local treesFolder = getTreesFolder(zoneName)
-    if not treesFolder or item.Parent ~= treesFolder then return false end
-    return getModelTargetCFrame(item) ~= nil
-end
-
-local function pickRandomTreeModel(zoneName, excludeModel)
-    local treesFolder = getTreesFolder(zoneName)
-    if not treesFolder then return nil end
-    local otherCandidates, fallbackCandidates = {}, {}
-    for _, child in ipairs(treesFolder:GetChildren()) do
-        if isValidTreeModel(child, zoneName) then
-            fallbackCandidates[#fallbackCandidates + 1] = child
-            if child ~= excludeModel then otherCandidates[#otherCandidates + 1] = child end
-        end
+local function snapFruits()
+    local s = {}
+    local gf = gfRoot()
+    if gf then
+        for _, ch in ipairs(gf:GetChildren()) do s[ch] = true end
     end
-    if #otherCandidates > 0 then return otherCandidates[math.random(1, #otherCandidates)] end
-    if #fallbackCandidates > 0 then return fallbackCandidates[math.random(1, #fallbackCandidates)] end
-    return nil
+    return s
 end
 
---================================================================
--- DETEKSI BUAH
---================================================================
-local function getZoneGroundAnchor(zoneName)
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if not lobby then return nil end
-    local treeZones = lobby:FindFirstChild("TreeZones")
-    if not treeZones then return nil end
-    local zoneFolder = treeZones:FindFirstChild(zoneName)
-    if not zoneFolder then return nil end
-    local ground = zoneFolder:FindFirstChild("Ground")
-    if not ground then return nil end
-    return getObjectCFrame(ground)
-end
-
-local function detectFruitZone(fruitModel)
-    local fruitCF = getObjectCFrame(fruitModel)
-    if not fruitCF then return nil end
-    local bestZone, bestDist = nil, math.huge
-    for _, zoneName in ipairs(ZONE_LIST) do
-        local groundCF = getZoneGroundAnchor(zoneName)
-        if groundCF then
-            local dist = (fruitCF.Position - groundCF.Position).Magnitude
-            if dist < bestDist then bestDist, bestZone = dist, zoneName end
-        end
-    end
-    return bestZone
-end
-
-local function isValidFruitModel(item, zoneName)
-    local groundFruits = Workspace:FindFirstChild("GroundFruits")
-    if not item or not item.Parent then return false end
-    if not groundFruits or item.Parent ~= groundFruits then return false end
-    if not item:IsA("Model") then return false end
-    if getObjectCFrame(item) == nil then return false end
-    if zoneName == "Zone1" then return item.Name == ZONE1_FRUIT_NAME end
-    return detectFruitZone(item) == zoneName
-end
-
-local function getAllFruitsSorted(zoneName)
-    local groundFruits = Workspace:FindFirstChild("GroundFruits")
-    if not groundFruits then return {} end
-    local _, _, myRoot = getCharacterParts()
-    local myPos = myRoot and myRoot.Position or Vector3.zero
-    local fruits = {}
-    for _, child in ipairs(groundFruits:GetChildren()) do
-        if isValidFruitModel(child, zoneName) then
-            local cf = getObjectCFrame(child)
-            if cf then
-                fruits[#fruits + 1] = { model = child, cf = cf, dist = (cf.Position - myPos).Magnitude }
+local function newFruits(snap, ref, radius)
+    local gf = gfRoot()
+    if not gf or not ref then return {} end
+    local out = {}
+    for _, ch in ipairs(gf:GetChildren()) do
+        if not snap[ch] then
+            local cf = cfOf(ch)
+            if cf and (cf.Position - ref).Magnitude <= radius then
+                out[#out+1] = { model = ch, pos = cf.Position, dist = (cf.Position - ref).Magnitude }
             end
         end
     end
-    table.sort(fruits, function(a, b) return a.dist < b.dist end)
-    return fruits
+    table.sort(out, function(a, b) return a.dist < b.dist end)
+    return out
 end
 
-local function countAvailableFruits(zoneName)
-    local groundFruits = Workspace:FindFirstChild("GroundFruits")
-    if not groundFruits then return 0 end
-    local count = 0
-    for _, child in ipairs(groundFruits:GetChildren()) do
-        if isValidFruitModel(child, zoneName) then count = count + 1 end
-    end
-    return count
-end
+local FRUIT_WORDS = { "apple", "mango", "pineapple", "coconut", "banana", "orange",
+    "grape", "strawberry", "chili", "meat", "candy", "snow", "chocolate", "fruit",
+    "carry", "hold" }
 
---================================================================
--- GERAKAN
---================================================================
-local function tweenToCFrameOnce(destCF, shouldContinueFn)
-    local char, hum, root = getCharacterParts()
-    if not (destCF and char and root) then return false end
-    if hum.Sit then hum.Sit = false; task.wait() end
-    char, hum, root = getCharacterParts()
-    if not root then return false end
-    local startPos = root.Position
-    local rot = root.CFrame.Rotation
-    local goalCF = CFrame.new(destCF.Position) * rot
-    local dist = (goalCF.Position - startPos).Magnitude
-    if dist <= ARRIVE_DIST then
-        root.CFrame = goalCF
-        root.AssemblyLinearVelocity = Vector3.zero
-        return true
-    end
-    local duration = math.max(dist / math.max(TWEEN_SPEED, 1), MIN_MOVE_TIME)
-    local alpha = Instance.new("NumberValue")
-    local tween = TweenService:Create(alpha, TweenInfo.new(duration, Enum.EasingStyle.Linear), { Value = 1 })
-    local done, cancelled = false, false
-    local completedConn = tween.Completed:Connect(function() done = true end)
-    lockCharacter()
-    local stepConn = RunService.Heartbeat:Connect(function()
-        local _, _, r = getCharacterParts()
-        if not r or (shouldContinueFn and not shouldContinueFn()) then
-            cancelled = true; tween:Cancel(); return
-        end
-        r.CFrame = CFrame.new(startPos:Lerp(goalCF.Position, alpha.Value)) * rot
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-    end)
-    tween:Play()
-    while not done do RunService.Heartbeat:Wait() end
-    stepConn:Disconnect(); completedConn:Disconnect(); alpha:Destroy()
-    if not cancelled then
-        local _, _, r = getCharacterParts()
-        if r then r.CFrame = goalCF; r.AssemblyLinearVelocity = Vector3.zero end
-    end
-    unlockCharacter()
-    return not cancelled
-end
-
-local function holdAt(getCF, continueFn)
-    local _, _, r0 = getCharacterParts()
-    if not r0 then return end
-    local rot = r0.CFrame.Rotation
-    local cf0 = getCF()
-    local pos = cf0 and cf0.Position or r0.Position
-    lockCharacter()
-    local conn = RunService.Heartbeat:Connect(function()
-        local _, _, r = getCharacterParts()
-        if not r then return end
-        r.CFrame = CFrame.new(pos) * rot
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-    end)
-    while continueFn() do
-        task.wait(0.1)
-        local cf = getCF()
-        if cf then pos = cf.Position end
-    end
-    conn:Disconnect()
-    unlockCharacter()
-end
-
-local function holdAndSwing(getCF, continueFn)
-    local _, _, r0 = getCharacterParts()
-    if not r0 then return end
-    local rot = r0.CFrame.Rotation
-    local cf0 = getCF()
-    local pos = cf0 and cf0.Position or r0.Position
-    lockCharacter()
-    local conn = RunService.Heartbeat:Connect(function()
-        local _, _, r = getCharacterParts()
-        if not r then return end
-        r.CFrame = CFrame.new(pos) * rot
-        r.AssemblyLinearVelocity = Vector3.zero
-        r.AssemblyAngularVelocity = Vector3.zero
-    end)
-    local lastSwingTime = 0
-    while continueFn() do
-        task.wait(0.1)
-        local cf = getCF()
-        if cf then pos = cf.Position end
-        if tick() - lastSwingTime >= SWING_INTERVAL then
-            performSwing()
-            lastSwingTime = tick()
-        end
-    end
-    conn:Disconnect()
-    unlockCharacter()
-end
-
---================================================================
--- PROXIMITY PROMPT
---================================================================
-local hasFastPrompt = type(fireproximityprompt) == "function"
-
-local function getPromptWorldPosition(prompt)
-    local parent = prompt.Parent
-    if parent and parent:IsA("BasePart") then return parent.Position
-    elseif parent and parent:IsA("Attachment") then return parent.WorldPosition
-    elseif parent and parent:IsA("Model") then
-        local cf = getObjectCFrame(parent)
-        if cf then return cf.Position end
-    end
-    local _, _, r = getCharacterParts()
-    return r and r.Position or nil
-end
-
-local function triggerSinglePrompt(prompt)
-    pcall(function()
-        if hasFastPrompt then
-            fireproximityprompt(prompt)
-        else
-            prompt:InputHoldBegin(); task.wait(math.max(prompt.HoldDuration, 0.05)); prompt:InputHoldEnd()
-        end
-    end)
-end
-
-local function triggerNearbyPrompts(centerPos, fruitModel, radius)
-    local groundFruits = Workspace:FindFirstChild("GroundFruits")
-    local searchRoots = {}
-    if fruitModel and fruitModel.Parent then searchRoots[#searchRoots + 1] = fruitModel end
-    if groundFruits then searchRoots[#searchRoots + 1] = groundFruits end
-    for _, rootObj in ipairs(searchRoots) do
-        for _, desc in ipairs(rootObj:GetDescendants()) do
-            if desc:IsA("ProximityPrompt") and desc.Enabled then
-                local pPos = getPromptWorldPosition(desc)
-                local _, _, r = getCharacterParts()
-                local refPos = centerPos or (r and r.Position)
-                if pPos and refPos and (pPos - refPos).Magnitude <= radius then
-                    triggerSinglePrompt(desc)
+local function isCarrying(ch)
+    local ok, res = pcall(function()
+        for _, d in ipairs(ch:GetDescendants()) do
+            if d:IsA("Tool") or d:IsA("Model") or d:IsA("BasePart") then
+                local ln = d.Name:lower()
+                for _, w in ipairs(FRUIT_WORDS) do
+                    if ln:find(w, 1, true) then return true end
                 end
             end
         end
-    end
-end
-
-local function triggerHomePrompts(homePos, radius)
-    if not homePos then return end
-    local areas = {}
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if lobby then areas[#areas + 1] = lobby end
-    areas[#areas + 1] = Workspace
-    for _, area in ipairs(areas) do
-        for _, desc in ipairs(area:GetDescendants()) do
-            if desc:IsA("ProximityPrompt") and desc.Enabled then
-                local pPos = getPromptWorldPosition(desc)
-                if pPos and (pPos - homePos).Magnitude <= radius then
-                    triggerSinglePrompt(desc)
-                end
-            end
-        end
-    end
-end
-
-local function triggerTrainingPrompt(trainPos, radius)
-    if not trainPos then return end
-    local lobby = Workspace:FindFirstChild("Lobby")
-    if not lobby then return end
-    for _, desc in ipairs(lobby:GetDescendants()) do
-        if desc:IsA("ProximityPrompt") and desc.Enabled then
-            local pPos = getPromptWorldPosition(desc)
-            if pPos and (pPos - trainPos).Magnitude <= radius then
-                triggerSinglePrompt(desc)
-            end
-        end
-    end
-end
-
---================================================================
--- REMOTE GAME
---================================================================
-local function fireEggGameRemote(remoteName, ...)
-    local eggGame = ReplicatedStorage:FindFirstChild("EggGame")
-    if not eggGame then return end
-    local remotes = eggGame:FindFirstChild("Remotes")
-    if not remotes then return end
-    local remote = remotes:FindFirstChild(remoteName)
-    if not remote then return end
-    local args = { ... }
-    pcall(function()
-        if remote:IsA("RemoteEvent") then remote:FireServer(table.unpack(args))
-        elseif remote:IsA("RemoteFunction") then remote:InvokeServer(table.unpack(args)) end
+        return false
     end)
+    return (ok and res) or false
 end
 
---================================================================
--- AUTO DODGE PVP
---================================================================
-local function getNearestEnemy()
-    local _, _, myRoot = getCharacterParts()
-    if not myRoot then return nil, math.huge end
-    local nearest, nearestDist = nil, math.huge
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and plr.Character then
-            local enemyRoot = plr.Character:FindFirstChild("HumanoidRootPart")
-            local enemyHum = plr.Character:FindFirstChildOfClass("Humanoid")
-            if enemyRoot and enemyHum and enemyHum.Health > 0 then
-                local dist = (enemyRoot.Position - myRoot.Position).Magnitude
-                if dist < nearestDist then nearest, nearestDist = plr, dist end
-            end
-        end
-    end
-    return nearest, nearestDist
-end
-
-local function dodgeAway(fromPos)
-    if isDodging then return end
-    isDodging = true
-    local _, _, root = getCharacterParts()
-    if not root then isDodging = false; return end
-    local dodgeDir
-    if fromPos then
-        dodgeDir = (root.Position - fromPos).Unit
-    else
-        dodgeDir = Vector3.new(math.random() - 0.5, 0, math.random() - 0.5).Unit
-    end
-    local dodgeTarget = root.Position + (dodgeDir * DODGE_DISTANCE) + Vector3.new(0, 5, 0)
-    root.CFrame = CFrame.new(dodgeTarget)
-    root.AssemblyLinearVelocity = Vector3.zero
-    root.AssemblyAngularVelocity = Vector3.zero
-    lastDodgeTime = tick()
-    task.wait(0.5)
-    isDodging = false
-end
-
-local function runAutoDodgeLoop()
-    if isRunningAutoDodge then return end
-    isRunningAutoDodge = true
-    local _, hum, _ = getCharacterParts()
-    if hum then lastHealth = hum.Health end
-    local healthConn = nil
-    if hum then
-        healthConn = track(hum.HealthChanged:Connect(function(newHealth)
-            if not autoDodgeEnabled or isDodging then return end
-            local drop = lastHealth - newHealth
-            if drop >= HEALTH_DROP_THRESHOLD and (tick() - lastDodgeTime) >= DODGE_COOLDOWN then
-                local enemy, _ = getNearestEnemy()
-                local enemyPos = nil
-                if enemy and enemy.Character then
-                    local er = enemy.Character:FindFirstChild("HumanoidRootPart")
-                    if er then enemyPos = er.Position end
-                end
-                dodgeAway(enemyPos)
-                waitForStandUp()
-            end
-            lastHealth = newHealth
-        end))
-    end
-    while alive and autoDodgeEnabled do
-        if not isDodging and (tick() - lastDodgeTime) >= DODGE_COOLDOWN then
-            local enemy, dist = getNearestEnemy()
-            if enemy and dist <= ENEMY_DETECT_RADIUS then
-                local enemyRoot = enemy.Character and enemy.Character:FindFirstChild("HumanoidRootPart")
-                if enemyRoot then
-                    local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-                    if myRoot then
-                        local toMe = (myRoot.Position - enemyRoot.Position).Unit
-                        local enemyLook = enemyRoot.CFrame.LookVector
-                        if toMe:Dot(enemyLook) > 0.3 then
-                            dodgeAway(enemyRoot.Position)
-                            waitForStandUp()
-                        end
+local function targetsInGuard()
+    local _, _, r = parts()
+    local ref = (r and r.Position) or GUARD_POS
+    if not ref then return {} end
+    local list = {}
+    for _, pl in ipairs(Players:GetPlayers()) do
+        if pl ~= LP and pl.Character then
+            local c = pl.Character
+            local root = c:FindFirstChild("HumanoidRootPart")
+            local hum = c:FindFirstChildOfClass("Humanoid")
+            if root and hum and hum.Health > 0 then
+                local carry = isCarrying(c)
+                if carry or OPT.bonkAll then
+                    local d = (root.Position - ref).Magnitude
+                    if d <= OPT.guardRadius then
+                        list[#list+1] = { root = root, pos = root.Position, dist = d, carry = carry }
                     end
                 end
             end
         end
-        task.wait(0.2)
     end
-    if healthConn then healthConn:Disconnect() end
-    isRunningAutoDodge = false
+    table.sort(list, function(a, b)
+        if a.carry ~= b.carry then return a.carry end
+        return a.dist < b.dist
+    end)
+    return list
 end
 
---================================================================
--- AUTO TRAIN
---================================================================
-local function runAutoTrainLoop()
-    if isRunningAutoTrain then return end
-    isRunningAutoTrain = true
-    if not TRAINING_POS then TRAINING_POS = detectTrainingPad() end
-    while alive and autoTrainEnabled and not TRAINING_POS do
-        TRAINING_POS = detectTrainingPad()
-        task.wait(5)
-    end
-    if not TRAINING_POS then isRunningAutoTrain = false; return end
-    local trainCF = CFrame.new(TRAINING_POS)
-    tweenToCFrameOnce(trainCF, function() return alive and autoTrainEnabled end)
-    while alive and autoTrainEnabled do
-        triggerTrainingPrompt(TRAINING_POS, 10)
-        task.wait(1)
-    end
-    isRunningAutoTrain = false
+--================ PROMPT & TOOL ================
+local fastPrompt = (type(fireproximityprompt) == "function")
+
+local function firePrompt(p)
+    pcall(function()
+        if fastPrompt then
+            fireproximityprompt(p)
+        else
+            p:InputHoldBegin()
+            task.wait(math.max(p.HoldDuration, 0.2))
+            p:InputHoldEnd()
+        end
+    end)
 end
 
---================================================================
--- SERVER HOPPER (MAX 7)
---================================================================
-local function getServerList()
-    local placeId = game.PlaceId
-    local servers = {}
-    local cursor = ""
-    for page = 1, 3 do
-        local url = string.format(
-            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&cursor=%s",
-            placeId, cursor)
-        local ok, result = pcall(function()
-            return HttpService:JSONDecode(game:HttpGet(url))
-        end)
-        if ok and result and result.data then
-            for _, srv in ipairs(result.data) do
-                if srv.playing and srv.maxPlayers then
-                    servers[#servers + 1] = { id = srv.id, playing = srv.playing, maxPlayers = srv.maxPlayers }
+local function promptsNear(center, rootObj, radius)
+    if not rootObj or not center then return false end
+    local fired = false
+    pcall(function()
+        for _, d in ipairs(rootObj:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled then
+                local pp = nil
+                local par = d.Parent
+                if par and par:IsA("BasePart") then
+                    pp = par.Position
+                elseif par and par:IsA("Attachment") then
+                    pp = par.WorldPosition
+                end
+                if pp and (pp - center).Magnitude <= radius then
+                    firePrompt(d)
+                    fired = true
                 end
             end
-            cursor = result.nextPageCursor or ""
-            if cursor == "" then break end
-        else
+        end
+    end)
+    return fired
+end
+
+local function equipTool()
+    local c = LP.Character
+    if not c then return end
+    for _, it in ipairs(c:GetChildren()) do
+        if it:IsA("Tool") then return end
+    end
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    if not bp then return end
+    local t = bp:FindFirstChildOfClass("Tool")
+    if not t then return end
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if h then pcall(function() h:EquipTool(t) end) end
+end
+
+local function swing()
+    local c = LP.Character
+    if not c then return end
+    for _, it in ipairs(c:GetChildren()) do
+        if it:IsA("Tool") then
+            pcall(function() it:Activate() end)
+            return
+        end
+    end
+end
+
+--================ POHON (hormat cooldown) ================
+local function zoneTrees(zi)
+    local zn = ZONES[zi]
+    if not zn then return nil end
+    local lobby = WS:FindFirstChild("Lobby")
+    if not lobby then return nil end
+    local tz = lobby:FindFirstChild("TreeZones")
+    if not tz then return nil end
+    local zf = tz:FindFirstChild(zn)
+    if not zf then return nil end
+    return zf:FindFirstChild("Trees")
+end
+
+local function treeReady(tree)
+    if not tree or not tree.Parent or not tree:IsA("Model") then return false end
+    if not cfOf(tree) then return false end
+    local hasPrompt = false
+    for _, d in ipairs(tree:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            hasPrompt = true
             break
         end
     end
-    return servers
+    return hasPrompt
 end
 
-local function hopToBestServer()
+local function pickTree(zi)
+    local tf = zoneTrees(zi)
+    if not tf then return nil end
+    local ready = {}
+    for _, ch in ipairs(tf:GetChildren()) do
+        if treeReady(ch) then ready[#ready+1] = ch end
+    end
+    if #ready == 0 then return nil end
+    return ready[math.random(1, #ready)]
+end
+
+--================ REMOTE: FEED & KODE ================
+local function findRemote(name)
+    local ln = name:lower()
+    for _, d in ipairs(RS:GetDescendants()) do
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction"))
+            and d.Name:lower():find(ln, 1, true) then
+            return d
+        end
+    end
+    return nil
+end
+
+local function fireRemote(r, ...)
+    if not r then return end
+    local args = table.pack(...)
+    pcall(function()
+        if r:IsA("RemoteEvent") then
+            r:FireServer(table.unpack(args, 1, args.n))
+        else
+            r:InvokeServer(table.unpack(args, 1, args.n))
+        end
+    end)
+end
+
+local CODES = { "CHRISTMAS", "METEOR", "SANTA" }
+local function redeemCodes()
+    local r = findRemote("code") or findRemote("redeem")
+    if not r then return 0 end
+    local n = 0
+    for _, code in ipairs(CODES) do
+        fireRemote(r, code)
+        task.wait(rand(0.8, 1.5))
+        n = n + 1
+    end
+    return n
+end
+
+--================ FPS BOOST ================
+local function fpsOn()
+    pcall(function()
+        savedFx.b = Lighting.Brightness
+        savedFx.gs = Lighting.GlobalShadows
+        savedFx.fe = Lighting.FogEnd
+        savedFx.fx = {}
+        for _, e in ipairs(Lighting:GetChildren()) do
+            if e:IsA("PostEffect") then
+                savedFx.fx[e] = e.Enabled
+                e.Enabled = false
+            end
+        end
+    end)
+    if type(setfpscap) == "function" then setfpscap(30) end
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 100000
+        Lighting.Brightness = 2
+    end)
+end
+
+local function fpsOff()
+    if type(setfpscap) == "function" then setfpscap(0) end
+    pcall(function()
+        if savedFx.b then Lighting.Brightness = savedFx.b end
+        if savedFx.gs ~= nil then Lighting.GlobalShadows = savedFx.gs end
+        if savedFx.fe then Lighting.FogEnd = savedFx.fe end
+        if savedFx.fx then
+            for e, v in pairs(savedFx.fx) do
+                if e.Parent then e.Enabled = v end
+            end
+        end
+    end)
+    savedFx = {}
+end
+
+--================ ANTI-AFK ================
+local idleConn = nil
+local function afkOn()
+    if idleConn then return end
+    idleConn = track(LP.Idled:Connect(function()
+        pcall(function()
+            VU:CaptureController()
+            VU:ClickButton2(Vector2.new(0, 0), WS.CurrentCamera.CFrame)
+        end)
+    end))
+end
+local function afkOff()
+    if idleConn then
+        pcall(function() idleConn:Disconnect() end)
+        idleConn = nil
+    end
+end
+
+--================ SERVER HOP ================
+local function serverList()
+    local out, cursor = {}, ""
+    for _ = 1, 2 do
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&cursor=%s",
+            game.PlaceId, cursor)
+        local ok, res = pcall(function() return Http:JSONDecode(game:HttpGet(url)) end)
+        if not ok or not res or not res.data then break end
+        for _, s in ipairs(res.data) do
+            if s.playing and s.maxPlayers and s.id ~= game.JobId then
+                out[#out+1] = { id = s.id, playing = s.playing }
+            end
+        end
+        cursor = res.nextPageCursor or ""
+        if cursor == "" then break end
+        task.wait(rand(1, 2))
+    end
+    return out
+end
+
+local function hopBusy()
     if isHopping then return end
     isHopping = true
-    local servers = getServerList()
-    if #servers == 0 then isHopping = false; return end
-    local candidates = {}
-    for _, srv in ipairs(servers) do
-        if srv.playing <= SERVER_HOP_MAX_PLAYERS and srv.id ~= game.JobId then
-            candidates[#candidates + 1] = srv
-        end
-    end
-    if #candidates == 0 then
-        table.sort(servers, function(a, b) return a.playing < b.playing end)
-        for _, srv in ipairs(servers) do
-            if srv.id ~= game.JobId then candidates[#candidates + 1] = srv; break end
-        end
-    end
-    if #candidates > 0 then
-        local chosen = candidates[math.random(1, #candidates)]
-        pcall(function()
-            TeleportService:TeleportToPlaceInstance(game.PlaceId, chosen.id, LocalPlayer)
-        end)
-    end
-    isHopping = false
-end
-
---================================================================
--- HELPERS
---================================================================
-local function getZoneIndex(zoneName)
-    for i, z in ipairs(ZONE_LIST) do
-        if z == zoneName then return i end
-    end
-    return 1
-end
-
-local function shouldCollectFirst()
-    local _, _, myRoot = getCharacterParts()
-    if not myRoot then return false end
-    local myPos = myRoot.Position
-    local fruits = getAllFruitsSorted(selectedCollectZone)
-    local fruitDist = (#fruits > 0) and fruits[1].dist or math.huge
-    local startIdx = getZoneIndex(selectedZoneStart)
-    local endIdx = getZoneIndex(selectedZoneEnd)
-    if startIdx > endIdx then startIdx, endIdx = endIdx, startIdx end
-    local treeDist = math.huge
-    for i = startIdx, endIdx do
-        local tf = getTreesFolder(ZONE_LIST[i])
-        if tf then
-            for _, ch in ipairs(tf:GetChildren()) do
-                if isValidTreeModel(ch, ZONE_LIST[i]) then
-                    local cf = getObjectCFrame(ch)
-                    if cf then
-                        local d = (cf.Position - myPos).Magnitude
-                        if d < treeDist then treeDist = d end
-                    end
-                end
+    saveConfig()
+    local done = false
+    for _ = 1, 3 do
+        local list = serverList()
+        local cands = {}
+        for _, s in ipairs(list) do
+            if s.playing >= OPT.hopMin and s.playing <= OPT.hopMax then
+                cands[#cands+1] = s
             end
         end
-    end
-    return fruitDist < treeDist
-end
-
---================================================================
--- COLLECT SINGLE FRUIT
---================================================================
-local function collectSingleFruit(fruitEntry, collectZone)
-    local fruit = fruitEntry.model
-    local fruitCF = fruitEntry.cf
-    if not fruit.Parent then return false end
-    local approachCF = fruitCF * CFrame.new(0, 2, 2)
-    local arrived = tweenToCFrameOnce(approachCF, function()
-        return alive and (smartFarmEnabled or collectFruitEnabled)
-            and fruit.Parent ~= nil
-            and isValidFruitModel(fruit, collectZone)
-    end)
-    if not arrived or not fruit.Parent then return false end
-    local _, _, r = getCharacterParts()
-    triggerNearbyPrompts(r and r.Position, fruit, PROMPT_RADIUS)
-    local holdTime = hasFastPrompt and HOLD_PROMPT_FAST or HOLD_PROMPT_SLOW
-    local tStart = os.clock()
-    holdAt(
-        function() return approachCF end,
-        function()
-            if not (smartFarmEnabled or collectFruitEnabled) then return false end
-            if not fruit.Parent then return false end
-            if os.clock() - tStart >= holdTime then return false end
-            local _, _, rr = getCharacterParts()
-            triggerNearbyPrompts(rr and rr.Position, fruit, PROMPT_RADIUS)
-            return true
+        if #cands > 0 then
+            local pick = cands[math.random(1, #cands)]
+            pcall(function()
+                if type(queue_on_teleport) == "function" and fileExists(SCRIPT_FILE) then
+                    queue_on_teleport(string.format("loadstring(readfile('%s'))()", SCRIPT_FILE))
+                end
+            end)
+            local ok2 = pcall(function()
+                Teleport:TeleportToPlaceInstance(game.PlaceId, pick.id, LP)
+            end)
+            if ok2 then
+                done = true
+                break
+            end
         end
-    )
-    task.wait(FRUIT_RECHECK_DELAY)
-    return true
+        task.wait(rand(5, 10))
+    end
+    if not done then isHopping = false end
 end
 
---================================================================
--- SMART FARM LOOP
---================================================================
-local function runSmartFarmLoop()
-    if isRunningSmartFarm then return end
-    isRunningSmartFarm = true
-    if not HOME_POS then HOME_POS = detectHomePosition() end
-    if not TRAINING_POS then TRAINING_POS = detectTrainingPad() end
-    activateGameAutoSwing()
-    local startIdx = getZoneIndex(selectedZoneStart)
-    local endIdx = getZoneIndex(selectedZoneEnd)
-    if startIdx > endIdx then startIdx, endIdx = endIdx, startIdx end
-    currentFarmZoneIndex = startIdx
-    while alive and smartFarmEnabled do
-        if isForestCurtainActive() then waitForestCurtain() end
-        local doCollectFirst = shouldCollectFirst()
-        if doCollectFirst then
-            local allFruits = getAllFruitsSorted(selectedCollectZone)
-            local collected = 0
-            for i = 1, math.min(MAX_FRUITS_PER_TRIP, #allFruits) do
-                if not smartFarmEnabled then break end
-                local entry = allFruits[i]
-                if not entry or not entry.model.Parent then continue end
-                if collectSingleFruit(entry, selectedCollectZone) then collected = collected + 1 end
-                if i < #allFruits then
-                    local nextEntry = allFruits[i + 1]
-                    if nextEntry and nextEntry.model.Parent then
-                        local _, _, mr = getCharacterParts()
-                        if mr and (nextEntry.cf.Position - mr.Position).Magnitude <= BATCH_COLLECT_RADIUS then
-                            task.wait(0.1)
-                        else
-                            break
+--================ LOOP: LINE GUARD ================
+local function loopGuard()
+    if runLG then return end
+    runLG = true
+    if not GUARD_POS then GUARD_POS = detectGuard() end
+    walkTo(GUARD_POS, 15)
+    nextRest = os.time() + rand(8, 12) * 60
+    while alive and OPT.lineGuard do
+        if os.time() >= nextRest then
+            restUntil = os.time() + rand(60, 120)
+            while alive and OPT.lineGuard and os.time() < restUntil do
+                task.wait(1)
+            end
+            restUntil = 0
+            nextRest = os.time() + rand(8, 12) * 60
+        end
+        local _, h, r = parts()
+        if not h then
+            task.wait(1)
+        else
+            local tgts = targetsInGuard()
+            if #tgts > 0 then
+                local t = tgts[1]
+                if math.random(1, 100) <= OPT.skipPct then
+                    task.wait(rand(0.8, 1.6))
+                else
+                    task.wait(rand(0.2, 0.5))
+                    local snap = snapFruits()
+                    local got = walkToTarget(t.root, OPT.guardRadius + 8, 6)
+                    if got and t.root.Parent then
+                        equipTool()
+                        for _ = 1, math.random(2, 4) do
+                            if not OPT.lineGuard or not t.root.Parent then break end
+                            local _, _, r2 = parts()
+                            if r2 and (r2.Position - t.root.Position).Magnitude > 12 then break end
+                            swing()
+                            task.wait(rand(0.4, 0.8))
+                        end
+                        local dropped = {}
+                        local t0 = os.clock()
+                        while os.clock() - t0 < 3 do
+                            dropped = newFruits(snap, t.pos, 8)
+                            if #dropped > 0 then break end
+                            task.wait(0.3)
+                        end
+                        for i = 1, math.min(2, #dropped) do
+                            if not OPT.lineGuard then break end
+                            local f = dropped[i]
+                            if f.model.Parent then
+                                walkTo(f.pos, 8)
+                                local _, _, r3 = parts()
+                                if r3 then
+                                    promptsNear(r3.Position, f.model, 6)
+                                    promptsNear(r3.Position, gfRoot(), 6)
+                                end
+                                task.wait(rand(0.5, 0.9))
+                            end
                         end
                     end
-                end
-            end
-            if collected > 0 then
-                local homeCF = CFrame.new(HOME_POS or RETURN_POS)
-                tweenToCFrameOnce(homeCF, function() return alive and smartFarmEnabled end)
-                task.wait(0.2)
-                triggerHomePrompts(HOME_POS or RETURN_POS, 15)
-                task.wait(0.3)
-                triggerHomePrompts(HOME_POS or RETURN_POS, 15)
-                task.wait(0.2)
-            end
-        else
-            local activeZone = ZONE_LIST[currentFarmZoneIndex]
-            if not activeZone then
-                currentFarmZoneIndex = startIdx
-                activeZone = ZONE_LIST[currentFarmZoneIndex]
-            end
-            local targetTree = pickRandomTreeModel(activeZone, lastChoppedTree)
-            if targetTree then
-                local destCF = getModelTargetCFrame(targetTree)
-                if destCF then
-                    tweenToCFrameOnce(destCF, function()
-                        return alive and smartFarmEnabled and isValidTreeModel(targetTree, activeZone)
-                    end)
-                    holdAndSwing(
-                        function() return getModelTargetCFrame(targetTree) end,
-                        function() return smartFarmEnabled and isValidTreeModel(targetTree, activeZone) end
-                    )
-                    if not isValidTreeModel(targetTree, activeZone) then lastChoppedTree = targetTree end
+                    walkTo(GUARD_POS, 15)
+                    task.wait(rand(0.3, 0.8))
                 end
             else
-                lastChoppedTree = nil
-                currentFarmZoneIndex = currentFarmZoneIndex + 1
-                if currentFarmZoneIndex > endIdx then currentFarmZoneIndex = startIdx end
-                task.wait(0.3)
-            end
-        end
-        if TRAINING_POS and smartFarmEnabled then
-            local _, _, mr = getCharacterParts()
-            if mr and (TRAINING_POS - mr.Position).Magnitude <= 50 then
-                local trainCF = CFrame.new(TRAINING_POS)
-                tweenToCFrameOnce(trainCF, function() return alive and smartFarmEnabled end)
-                triggerTrainingPrompt(TRAINING_POS, 10)
-                task.wait(0.5)
-            end
-        end
-        task.wait(LOOP_DELAY)
-    end
-    isRunningSmartFarm = false
-end
-
---================================================================
--- MANUAL LOOPS
---================================================================
-local function runAutoTreeLoop()
-    if isRunningAutoTree then return end
-    isRunningAutoTree = true
-    activateGameAutoSwing()
-    local startIdx = getZoneIndex(selectedZoneStart)
-    local endIdx = getZoneIndex(selectedZoneEnd)
-    if startIdx > endIdx then startIdx, endIdx = endIdx, startIdx end
-    currentFarmZoneIndex = startIdx
-    while alive and autoTreeEnabled do
-        local activeZone = ZONE_LIST[currentFarmZoneIndex]
-        if not activeZone then
-            currentFarmZoneIndex = startIdx
-            activeZone = ZONE_LIST[currentFarmZoneIndex]
-        end
-        local targetTree = pickRandomTreeModel(activeZone, lastChoppedTree)
-        if targetTree then
-            local destCF = getModelTargetCFrame(targetTree)
-            if destCF then
-                tweenToCFrameOnce(destCF, function()
-                    return alive and autoTreeEnabled and isValidTreeModel(targetTree, activeZone)
-                end)
-                holdAndSwing(
-                    function() return getModelTargetCFrame(targetTree) end,
-                    function() return autoTreeEnabled and isValidTreeModel(targetTree, activeZone) end
-                )
-                if not isValidTreeModel(targetTree, activeZone) then lastChoppedTree = targetTree end
-            end
-        else
-            lastChoppedTree = nil
-            currentFarmZoneIndex = currentFarmZoneIndex + 1
-            if currentFarmZoneIndex > endIdx then currentFarmZoneIndex = startIdx end
-            task.wait(0.3)
-        end
-        task.wait(LOOP_DELAY)
-    end
-    isRunningAutoTree = false
-end
-
-local function runCollectFruitLoop()
-    if isRunningCollectFruit then return end
-    isRunningCollectFruit = true
-    if not HOME_POS then HOME_POS = detectHomePosition() end
-    while alive and collectFruitEnabled do
-        local allFruits = getAllFruitsSorted(selectedCollectZone)
-        if #allFruits > 0 then
-            local _, _, startRoot = getCharacterParts()
-            local lookVec = startRoot and startRoot.CFrame.LookVector or Vector3.new(0, 0, -1)
-            local returnCF = CFrame.lookAt(HOME_POS or RETURN_POS, (HOME_POS or RETURN_POS) + lookVec)
-            for i = 1, math.min(MAX_FRUITS_PER_TRIP, #allFruits) do
-                if not collectFruitEnabled then break end
-                local entry = allFruits[i]
-                if not entry or not entry.model.Parent then continue end
-                collectSingleFruit(entry, selectedCollectZone)
-                if i < #allFruits then
-                    local nextEntry = allFruits[i + 1]
-                    if nextEntry and nextEntry.model.Parent then
-                        local _, _, mr = getCharacterParts()
-                        if mr and (nextEntry.cf.Position - mr.Position).Magnitude <= BATCH_COLLECT_RADIUS then
-                            task.wait(0.1)
-                        else
-                            break
-                        end
+                local near = fruitsNear(r.Position, 10)
+                if #near > 0 then
+                    local f = near[1]
+                    walkTo(f.pos, 8)
+                    local _, _, r3 = parts()
+                    if r3 then
+                        promptsNear(r3.Position, f.model, 6)
+                        promptsNear(r3.Position, gfRoot(), 6)
                     end
+                    task.wait(rand(0.5, 0.9))
+                    walkTo(GUARD_POS, 15)
+                else
+                    task.wait(rand(0.4, 0.9))
                 end
             end
-            if collectFruitEnabled then
-                tweenToCFrameOnce(returnCF, function() return collectFruitEnabled end)
+        end
+    end
+    runLG = false
+end
+
+--================ LOOP: CHOP FARM ================
+local function loopChop()
+    if runCF then return end
+    runCF = true
+    if not HOME_POS then HOME_POS = detectHome() end
+    while alive and OPT.chopFarm do
+        local zStart = math.clamp(OPT.chopStart, 1, #ZONES)
+        local zEnd = math.clamp(OPT.chopEnd, 1, #ZONES)
+        if zStart > zEnd then zStart, zEnd = zEnd, zStart end
+        local tree = nil
+        for z = zStart, zEnd do
+            tree = pickTree(z)
+            if tree then break end
+        end
+        if tree then
+            local cf = cfOf(tree)
+            if cf then
+                walkTo(cf.Position, 20)
+                local _, _, r = parts()
+                if r and (r.Position - cf.Position).Magnitude <= 15 then
+                    equipTool()
+                    promptsNear(r.Position, tree, 8)
+                    for _ = 1, math.random(3, 6) do
+                        if not OPT.chopFarm or not tree.Parent then break end
+                        swing()
+                        task.wait(rand(0.5, 1.1))
+                    end
+                    task.wait(rand(0.5, 1.0))
+                    local _, _, r2 = parts()
+                    local fruits = fruitsNear(r2 and r2.Position, 15)
+                    for i = 1, math.min(2, #fruits) do
+                        if not OPT.chopFarm then break end
+                        local f = fruits[i]
+                        if f.model.Parent then
+                            walkTo(f.pos, 8)
+                            local _, _, r3 = parts()
+                            if r3 then
+                                promptsNear(r3.Position, f.model, 6)
+                                promptsNear(r3.Position, gfRoot(), 6)
+                            end
+                            task.wait(rand(0.5, 0.9))
+                        end
+                    end
+                    walkTo(HOME_POS, 20)
+                    local _, _, r4 = parts()
+                    if r4 then
+                        local lobby = WS:FindFirstChild("Lobby")
+                        promptsNear(r4.Position, lobby or WS, 12)
+                    end
+                    task.wait(rand(0.4, 0.8))
+                end
+            end
+        else
+            task.wait(rand(2, 4))
+        end
+    end
+    runCF = false
+end
+
+--================ LOOP: AUTO FEED ================
+local function loopFeed()
+    if runAF then return end
+    runAF = true
+    local rFeed = findRemote("feed")
+    local rPet = findRemote("equipbest")
+    while alive and OPT.autoFeed do
+        fireRemote(rFeed)
+        fireRemote(rPet)
+        task.wait(rand(1.5, 2.5))
+    end
+    runAF = false
+end
+
+--================ LOOP: HOP WATCH ================
+local function loopHop()
+    if runHW then return end
+    runHW = true
+    while alive and OPT.autoHop do
+        task.wait(20)
+        if alive and OPT.autoHop and not isHopping then
+            if #Players:GetPlayers() <= OPT.hopBelow then
+                hopBusy()
             end
         end
-        task.wait(LOOP_DELAY)
     end
-    isRunningCollectFruit = false
+    runHW = false
 end
 
-local function interruptibleWait(getEnabled, delaySec)
-    local elapsed = 0
-    while getEnabled() and elapsed < delaySec do
-        local step = math.min(0.15, delaySec - elapsed)
-        task.wait(step)
-        elapsed = elapsed + step
-    end
-end
-
-local function runEquipBestLoop()
-    if isRunningEquipBest then return end
-    isRunningEquipBest = true
-    while alive and equipBestEnabled do
-        fireEggGameRemote("EquipBestPets")
-        interruptibleWait(function() return equipBestEnabled end, EQUIP_BEST_DELAY)
-    end
-    isRunningEquipBest = false
-end
-
-local function runUpgradeBaseLoop()
-    if isRunningUpgradeBase then return end
-    isRunningUpgradeBase = true
-    while alive and upgradeBaseEnabled do
-        fireEggGameRemote("UpgradePen")
-        interruptibleWait(function() return upgradeBaseEnabled end, UPGRADE_BASE_DELAY)
-    end
-    isRunningUpgradeBase = false
-end
-
-local function runUpgradeTrainerLoop()
-    if isRunningUpgradeTrainer then return end
-    isRunningUpgradeTrainer = true
-    while alive and upgradeTrainerEnabled do
-        fireEggGameRemote("TrainUpgrade")
-        interruptibleWait(function() return upgradeTrainerEnabled end, UPGRADE_TRAINER_DELAY)
-    end
-    isRunningUpgradeTrainer = false
-end
-
---================================================================
--- UI — YANTOHUB GALAXY EDITION (v6.1, dipastikan render)
---================================================================
-local PARENT
+--================ UI ================
+local parent
 do
     local ok, h = pcall(function() return gethui and gethui() end)
     if ok and h then
-        PARENT = h
+        parent = h
     else
         local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
-        PARENT = (ok2 and cg) or LocalPlayer:WaitForChild("PlayerGui")
+        parent = (ok2 and cg) or LP:WaitForChild("PlayerGui")
     end
 end
 pcall(function()
-    for _, nm in ipairs({ "YantoHubGalaxy", "YantoChopHubGui" }) do
-        local old = PARENT:FindFirstChild(nm)
-        if old then old:Destroy() end
+    for _, n in ipairs({ "YantoHub8", "YantoHubGalaxy" }) do
+        local o = parent:FindFirstChild(n)
+        if o then o:Destroy() end
     end
 end)
 
-local GC = {
-    bg    = Color3.fromRGB(3, 10, 7),
+local C = {
+    bg = Color3.fromRGB(3, 10, 7),
     panel = Color3.fromRGB(6, 24, 16),
-    dim   = Color3.fromRGB(12, 40, 28),
-    line  = Color3.fromRGB(16, 185, 129),
-    neon  = Color3.fromRGB(57, 255, 136),
-    text  = Color3.fromRGB(220, 255, 235),
-    sub   = Color3.fromRGB(130, 170, 150),
-    off   = Color3.fromRGB(34, 52, 44),
-    bad   = Color3.fromRGB(255, 82, 96),
+    line = Color3.fromRGB(16, 185, 129),
+    neon = Color3.fromRGB(57, 255, 136),
+    text = Color3.fromRGB(220, 255, 235),
+    sub = Color3.fromRGB(130, 170, 150),
+    off = Color3.fromRGB(34, 52, 44),
+    bad = Color3.fromRGB(255, 82, 96),
 }
-
-local function new(class, props, parent)
-    local i = Instance.new(class)
+local function mk(cls, props, par)
+    local i = Instance.new(cls)
     for k, v in pairs(props or {}) do i[k] = v end
-    if parent then i.Parent = parent end
+    if par then i.Parent = par end
     return i
 end
-local function corner(i, r) return new("UICorner", { CornerRadius = UDim.new(0, r) }, i) end
-local function stroke(i, col, th, tr)
-    return new("UIStroke", {
-        Color = col, Thickness = th or 1, Transparency = tr or 0,
-        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
-    }, i)
-end
-local function tw(i, t, props)
-    TweenService:Create(i, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+local function crn(i, r) return mk("UICorner", { CornerRadius = UDim.new(0, r) }, i) end
+local function stk(i, col, th, tr)
+    return mk("UIStroke", { Color = col, Thickness = th or 1, Transparency = tr or 0 }, i)
 end
 
-local uiConns = {}
-local uiAlive = true
-local function u(c) uiConns[#uiConns + 1] = c return c end
+local gui = mk("ScreenGui", { Name = "YantoHub8", ResetOnSpawn = false,
+    IgnoreGuiInset = true, DisplayOrder = 999 })
+gui.Parent = parent
 
-local OPT = {
-    smartFarm = false, autoChop = false, collectFruit = false,
-    equipBest = false, upgradeBase = false, upgradeTrainer = false,
-    autoDodge = false, autoTrain = false, fps = false,
-    speed = 100, zoneStart = "Zone1", zoneEnd = "Zone1", collectZone = "Zone1",
-}
-local Syncers = {}
-local OPT_HANDLERS = {}
-local refreshStatus = function() end
+local main = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5),
+    Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(300, 430),
+    BackgroundColor3 = C.bg, BackgroundTransparency = 0.12,
+    BorderSizePixel = 0, ClipsDescendants = true }, gui)
+crn(main, 14)
+stk(main, C.line, 1.2, 0.35)
 
-local function addSync(key, f)
-    Syncers[key] = Syncers[key] or {}
-    table.insert(Syncers[key], f)
-end
-local function getOpt(key, fallback)
-    local v = OPT[key]
-    if v == nil then return fallback end
-    return v
-end
-local function setOpt(key, val)
-    OPT[key] = val
-    for _, f in ipairs(Syncers[key] or {}) do pcall(f, val) end
-    local h = OPT_HANDLERS[key]
-    if h then task.spawn(function() pcall(h, val) end) end
-    pcall(refreshStatus)
-end
+local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 36), BackgroundTransparency = 1 }, main)
+mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 0),
+    Size = UDim2.new(1, -60, 1, 0), Font = Enum.Font.GothamBold, TextSize = 14,
+    Text = "✦ YantoHub v8.0 META", TextColor3 = C.neon,
+    TextXAlignment = Enum.TextXAlignment.Left }, header)
+local minBtn = mk("TextButton", { AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(30, 26),
+    BackgroundColor3 = C.panel, Text = "—", Font = Enum.Font.GothamBold,
+    TextSize = 14, TextColor3 = C.text, AutoButtonColor = false }, header)
+crn(minBtn, 7)
+stk(minBtn, C.line, 1, 0.5)
 
-OPT_HANDLERS.smartFarm = function(v) smartFarmEnabled = v; if v and not isRunningSmartFarm then task.spawn(runSmartFarmLoop) end end
-OPT_HANDLERS.autoChop = function(v) autoTreeEnabled = v; if v and not isRunningAutoTree then task.spawn(runAutoTreeLoop) end end
-OPT_HANDLERS.collectFruit = function(v) collectFruitEnabled = v; if v and not isRunningCollectFruit then task.spawn(runCollectFruitLoop) end end
-OPT_HANDLERS.equipBest = function(v) equipBestEnabled = v; if v and not isRunningEquipBest then task.spawn(runEquipBestLoop) end end
-OPT_HANDLERS.upgradeBase = function(v) upgradeBaseEnabled = v; if v and not isRunningUpgradeBase then task.spawn(runUpgradeBaseLoop) end end
-OPT_HANDLERS.upgradeTrainer = function(v) upgradeTrainerEnabled = v; if v and not isRunningUpgradeTrainer then task.spawn(runUpgradeTrainerLoop) end end
-OPT_HANDLERS.autoDodge = function(v) autoDodgeEnabled = v; if v and not isRunningAutoDodge then task.spawn(runAutoDodgeLoop) end end
-OPT_HANDLERS.autoTrain = function(v) autoTrainEnabled = v; if v and not isRunningAutoTrain then task.spawn(runAutoTrainLoop) end end
-OPT_HANDLERS.fps = function(v) fpsBoosterEnabled = v; if v then enableFPSBooster() else disableFPSBooster() end end
-OPT_HANDLERS.speed = function(v) TWEEN_SPEED = tonumber(v) or TWEEN_SPEED end
-OPT_HANDLERS.zoneStart = function(v) selectedZoneStart = v; lastChoppedTree = nil; currentFarmZoneIndex = getZoneIndex(v) end
-OPT_HANDLERS.zoneEnd = function(v) selectedZoneEnd = v end
-OPT_HANDLERS.collectZone = function(v) selectedCollectZone = v end
+local mini = mk("TextButton", { Position = UDim2.new(0, 12, 0.5, -22),
+    Size = UDim2.fromOffset(44, 44), BackgroundColor3 = C.bg, Text = "Y",
+    Font = Enum.Font.GothamBlack, TextSize = 20, TextColor3 = C.neon,
+    AutoButtonColor = false, Visible = false }, gui)
+crn(mini, 22)
+stk(mini, C.neon, 1.5, 0.2)
+minBtn.Activated:Connect(function()
+    main.Visible = false
+    mini.Visible = true
+end)
+mini.Activated:Connect(function()
+    main.Visible = true
+    mini.Visible = false
+end)
 
--- ScreenGui
-local Gui = new("ScreenGui", {
-    Name = "YantoHubGalaxy", ResetOnSpawn = false, IgnoreGuiInset = true,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999,
-})
-Gui.Parent = PARENT
-
-local cam = Workspace.CurrentCamera
-local vp = cam and cam.ViewportSize or Vector2.new(800, 400)
-local W = math.clamp(vp.X - 24, 300, 440)
-local H = math.clamp(vp.Y - 24, 300, 420)
-
-local Main = new("Frame", {
-    Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(W, H),
-    BackgroundColor3 = GC.bg, BackgroundTransparency = 0.87,
-    BorderSizePixel = 0, ClipsDescendants = true,
-}, Gui)
-corner(Main, 16)
-stroke(Main, GC.line, 1.2, 0.35)
-local scaleUI = new("UIScale", { Scale = 0.92 }, Main)
-
--- Galaxy layer
-local Galaxy = new("Frame", {
-    Name = "Galaxy", Size = UDim2.fromScale(1, 1),
-    BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 1,
-}, Main)
-corner(Galaxy, 16)
-
-local function nebula(x, y, size, col, tr, rot)
-    local f = new("Frame", {
-        Position = UDim2.fromScale(x, y), Size = UDim2.fromOffset(size, size),
-        AnchorPoint = Vector2.new(0.5, 0.5),
-        BackgroundColor3 = col, BackgroundTransparency = tr,
-        BorderSizePixel = 0, ZIndex = 1,
-    }, Galaxy)
-    corner(f, size)
-    new("UIGradient", {
-        Rotation = rot,
-        Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.35),
-            NumberSequenceKeypoint.new(1, 1),
-        }),
-    }, f)
-    return f
-end
-local nbList = {
-    nebula(0.15, 0.20, 280, Color3.fromRGB(16, 185, 129), 0.80, 45),
-    nebula(0.85, 0.75, 320, Color3.fromRGB(4, 90, 55), 0.78, 200),
-    nebula(0.55, 0.45, 200, Color3.fromRGB(57, 255, 136), 0.90, 120),
-}
-for _, n in ipairs(nbList) do
-    local p = n.Position
-    TweenService:Create(n, TweenInfo.new(9 + math.random() * 5, Enum.EasingStyle.Sine,
-        Enum.EasingDirection.InOut, -1, true),
-        { Position = UDim2.fromScale(p.X.Scale + 0.06, p.Y.Scale - 0.06) }):Play()
-end
-
-local rng = Random.new(77)
-for _ = 1, 48 do
-    local s = rng:NextInteger(1, 2)
-    local star = new("Frame", {
-        Position = UDim2.fromScale(rng:NextNumber(), rng:NextNumber()),
-        Size = UDim2.fromOffset(s, s), BorderSizePixel = 0, ZIndex = 2,
-        BackgroundColor3 = (rng:NextNumber() > 0.6) and GC.neon or Color3.fromRGB(210, 255, 225),
-        BackgroundTransparency = rng:NextNumber(0.35, 0.8),
-    }, Galaxy)
-    corner(star, 2)
-    TweenService:Create(star, TweenInfo.new(rng:NextNumber(1.2, 3.5), Enum.EasingStyle.Sine,
-        Enum.EasingDirection.InOut, -1, true), { BackgroundTransparency = 0.95 }):Play()
-end
-
--- Header
-local Header = new("Frame", {
-    Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, ZIndex = 5,
-}, Main)
-new("TextLabel", {
-    BackgroundTransparency = 1, Position = UDim2.new(0, 14, 0, 0),
-    Size = UDim2.new(1, -70, 1, 0), Font = Enum.Font.GothamBold, TextSize = 15,
-    Text = "✦ YantoHub Galaxy v6.1", TextColor3 = GC.neon,
-    TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 6,
-}, Header)
-
-local MinBtn = new("TextButton", {
-    AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0),
-    Size = UDim2.fromOffset(32, 28), BackgroundColor3 = GC.dim, BackgroundTransparency = 0.3,
-    Text = "—", Font = Enum.Font.GothamBold, TextSize = 16, TextColor3 = GC.text,
-    AutoButtonColor = false, ZIndex = 7,
-}, Header)
-corner(MinBtn, 8); stroke(MinBtn, GC.line, 1, 0.5)
-
-new("Frame", {
-    Position = UDim2.new(0, 12, 1, -1), Size = UDim2.new(1, -24, 0, 1),
-    BackgroundColor3 = GC.line, BackgroundTransparency = 0.6, BorderSizePixel = 0, ZIndex = 5,
-}, Header)
-
-local Mini = new("TextButton", {
-    Position = UDim2.new(0, 12, 0.5, -24), Size = UDim2.fromOffset(48, 48),
-    BackgroundColor3 = GC.bg, BackgroundTransparency = 0.25, Text = "Y",
-    Font = Enum.Font.GothamBlack, TextSize = 22, TextColor3 = GC.neon,
-    AutoButtonColor = false, Visible = false, ZIndex = 20,
-}, Gui)
-corner(Mini, 24); stroke(Mini, GC.neon, 1.5, 0.2)
-
-local function showMain(v)
-    if v then
-        Main.Visible = true; Mini.Visible = false
-        scaleUI.Scale = 0.92; tw(scaleUI, 0.18, { Scale = 1 })
-    else
-        Main.Visible = false; Mini.Visible = true
-    end
-end
-u(MinBtn.Activated:Connect(function() showMain(false) end))
-u(Mini.Activated:Connect(function() showMain(true) end))
-
--- Drag
 do
-    local dragging, dStart, sPos = false, nil, nil
-    u(Header.InputBegan:Connect(function(i)
+    local drag, ds, sp = false, nil, nil
+    header.InputBegan:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1
-        or i.UserInputType == Enum.UserInputType.Touch then
-            dragging = true; dStart = i.Position; sPos = Main.Position
+            or i.UserInputType == Enum.UserInputType.Touch then
+            drag = true
+            ds = i.Position
+            sp = main.Position
         end
-    end))
-    u(UserInputService.InputChanged:Connect(function(i)
-        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
-        or i.UserInputType == Enum.UserInputType.Touch) then
-            local d = i.Position - dStart
-            Main.Position = UDim2.new(sPos.X.Scale, sPos.X.Offset + d.X,
-                                      sPos.Y.Scale, sPos.Y.Offset + d.Y)
+    end)
+    UIS.InputChanged:Connect(function(i)
+        if drag and (i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - ds
+            main.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
         end
-    end))
-    u(UserInputService.InputEnded:Connect(function(i)
+    end)
+    UIS.InputEnded:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1
-        or i.UserInputType == Enum.UserInputType.Touch then dragging = false end
-    end))
-end
-
--- Tabs & pages
-local TabBar = new("Frame", {
-    Position = UDim2.new(0, 8, 0, 46), Size = UDim2.new(1, -16, 0, 34),
-    BackgroundTransparency = 1, ZIndex = 5,
-}, Main)
-new("UIListLayout", {
-    FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-}, TabBar)
-
-local Content = new("Frame", {
-    Position = UDim2.new(0, 8, 0, 86), Size = UDim2.new(1, -16, 1, -94),
-    BackgroundTransparency = 1, ZIndex = 5,
-}, Main)
-
-local Pages, TabBtns = {}, {}
-local function makePage(name)
-    local p = new("ScrollingFrame", {
-        Name = name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
-        BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = GC.line,
-        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        ScrollingDirection = Enum.ScrollingDirection.Y, Visible = false, ZIndex = 5,
-    }, Content)
-    new("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, p)
-    new("UIPadding", { PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6) }, p)
-    Pages[name] = p
-    return p
-end
-local function selectTab(name)
-    for n, p in pairs(Pages) do p.Visible = (n == name) end
-    for n, b in pairs(TabBtns) do
-        local on = (n == name)
-        tw(b, 0.15, { BackgroundTransparency = on and 0.35 or 0.7 })
-        b.TextColor3 = on and GC.neon or GC.sub
-        if b:FindFirstChildOfClass("UIStroke") then
-            b:FindFirstChildOfClass("UIStroke").Transparency = on and 0.1 or 0.7
+            or i.UserInputType == Enum.UserInputType.Touch then
+            drag = false
         end
-    end
-end
-local function makeTab(name, icon, order)
-    local b = new("TextButton", {
-        Size = UDim2.new(0.25, -5, 1, 0), LayoutOrder = order,
-        BackgroundColor3 = GC.panel, BackgroundTransparency = 0.7,
-        Text = icon .. " " .. name, Font = Enum.Font.GothamBold, TextSize = 12,
-        TextColor3 = GC.sub, AutoButtonColor = false, ZIndex = 6,
-    }, TabBar)
-    corner(b, 9); stroke(b, GC.line, 1, 0.7)
-    b.Activated:Connect(function() selectTab(name) end)
-    TabBtns[name] = b
-end
-
-local PMain = makePage("Main")
-local PFarm = makePage("Farming")
-local PColl = makePage("Collection")
-local PSet  = makePage("Settings")
-makeTab("Main", "🏠", 1)
-makeTab("Farming", "🌲", 2)
-makeTab("Collection", "🍎", 3)
-makeTab("Settings", "⚙️", 4)
-
--- Komponen
-local function Section(page, text)
-    new("TextLabel", {
-        Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, Text = text:upper(),
-        Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = GC.line,
-        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 6,
-    }, page)
-end
-
-local function Toggle(page, label, key)
-    local row = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = GC.panel, BackgroundTransparency = 0.4,
-        Text = "", AutoButtonColor = false, ZIndex = 6,
-    }, page)
-    corner(row, 10); stroke(row, GC.line, 1, 0.65)
-    new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 0),
-        Size = UDim2.new(1, -110, 1, 0), Text = label, Font = Enum.Font.GothamMedium,
-        TextSize = 14, TextColor3 = GC.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 7,
-    }, row)
-    local st = new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(1, -100, 0, 0),
-        Size = UDim2.fromOffset(34, 40), Font = Enum.Font.GothamBold, TextSize = 11,
-        Text = "OFF", TextColor3 = GC.sub, ZIndex = 7,
-    }, row)
-    local sw = new("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0),
-        Size = UDim2.fromOffset(44, 22), BackgroundColor3 = GC.off, ZIndex = 7,
-    }, row)
-    corner(sw, 11)
-    local swStroke = stroke(sw, GC.line, 1, 0.7)
-    local knob = new("Frame", {
-        Position = UDim2.new(0, 3, 0.5, -8), Size = UDim2.fromOffset(16, 16),
-        BackgroundColor3 = Color3.fromRGB(235, 255, 242), ZIndex = 8,
-    }, sw)
-    corner(knob, 8)
-    local function apply(v)
-        v = v and true or false
-        tw(sw, 0.15, { BackgroundColor3 = v and GC.line or GC.off })
-        tw(knob, 0.15, { Position = v and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8) })
-        swStroke.Color = v and GC.neon or GC.line
-        swStroke.Transparency = v and 0.1 or 0.7
-        st.Text = v and "ON" or "OFF"
-        st.TextColor3 = v and GC.neon or GC.sub
-    end
-    addSync(key, apply)
-    apply(OPT[key])
-    row.Activated:Connect(function() setOpt(key, not OPT[key]) end)
-end
-
-local function Dropdown(page, label, key, options, default)
-    local holder = new("Frame", {
-        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-        BackgroundTransparency = 1, ZIndex = 6,
-    }, page)
-    new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, holder)
-    local head = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = GC.panel, BackgroundTransparency = 0.4,
-        Text = "", AutoButtonColor = false, LayoutOrder = 1, ZIndex = 6,
-    }, holder)
-    corner(head, 10); stroke(head, GC.line, 1, 0.65)
-    new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 0),
-        Size = UDim2.new(0.5, -12, 1, 0), Text = label, Font = Enum.Font.GothamMedium,
-        TextSize = 14, TextColor3 = GC.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 7,
-    }, head)
-    local val = new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(0.5, 0, 0, 0),
-        Size = UDim2.new(0.5, -30, 1, 0), Text = "", Font = Enum.Font.GothamBold,
-        TextSize = 14, TextColor3 = GC.neon, TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 7,
-    }, head)
-    local arrow = new("TextLabel", {
-        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -8, 0, 0), Size = UDim2.fromOffset(18, 40),
-        Text = "▾", Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = GC.line, ZIndex = 7,
-    }, head)
-    local listH = math.min(#options * 30 + 8, 124)
-    local list = new("ScrollingFrame", {
-        Size = UDim2.new(1, 0, 0, listH), BackgroundColor3 = GC.bg, BackgroundTransparency = 0.55,
-        BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = GC.line,
-        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        Visible = false, LayoutOrder = 2, ZIndex = 8,
-    }, holder)
-    corner(list, 10); stroke(list, GC.line, 1, 0.55)
-    new("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }, list)
-    new("UIPadding", { PaddingTop = UDim.new(0, 4), PaddingBottom = UDim.new(0, 4),
-        PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4) }, list)
-    local optBtns = {}
-    local function apply(v)
-        v = v or default
-        val.Text = tostring(v)
-        for name, b in pairs(optBtns) do
-            local on = (name == v)
-            b.BackgroundTransparency = on and 0.45 or 1
-            b.TextColor3 = on and GC.neon or GC.text
-        end
-    end
-    for idx, name in ipairs(options) do
-        local b = new("TextButton", {
-            Size = UDim2.new(1, 0, 0, 28), BackgroundColor3 = GC.line, BackgroundTransparency = 1,
-            Text = name, Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = GC.text,
-            AutoButtonColor = false, LayoutOrder = idx, ZIndex = 9,
-        }, list)
-        corner(b, 7)
-        b.Activated:Connect(function()
-            setOpt(key, name)
-            list.Visible = false; arrow.Text = "▾"
-        end)
-        optBtns[name] = b
-    end
-    addSync(key, apply)
-    apply(getOpt(key, default))
-    head.Activated:Connect(function()
-        list.Visible = not list.Visible
-        arrow.Text = list.Visible and "▴" or "▾"
     end)
 end
 
-local function Slider(page, label, key, min, max, step)
-    step = step or 1
-    local row = new("Frame", {
-        Size = UDim2.new(1, 0, 0, 56), BackgroundColor3 = GC.panel, BackgroundTransparency = 0.4,
-        ZIndex = 6,
-    }, page)
-    corner(row, 10); stroke(row, GC.line, 1, 0.65)
-    new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(0, 12, 0, 4),
-        Size = UDim2.new(0.6, 0, 0, 22), Text = label, Font = Enum.Font.GothamMedium,
-        TextSize = 14, TextColor3 = GC.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 7,
-    }, row)
-    local vl = new("TextLabel", {
-        BackgroundTransparency = 1, AnchorPoint = Vector2.new(1, 0),
-        Position = UDim2.new(1, -12, 0, 4), Size = UDim2.new(0.3, 0, 0, 22),
-        Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = GC.neon,
-        TextXAlignment = Enum.TextXAlignment.Right, ZIndex = 7, Text = "",
-    }, row)
-    local trackBtn = new("TextButton", {
-        Position = UDim2.new(0, 14, 0, 36), Size = UDim2.new(1, -28, 0, 8),
-        BackgroundColor3 = GC.off, Text = "", AutoButtonColor = false, ZIndex = 7,
-    }, row)
-    corner(trackBtn, 4)
-    local fill = new("Frame", {
-        Size = UDim2.fromScale(0, 1), BackgroundColor3 = GC.line, BorderSizePixel = 0, ZIndex = 8,
-    }, trackBtn)
-    corner(fill, 4)
-    new("UIGradient", { Color = ColorSequence.new(GC.line, GC.neon) }, fill)
-    local knob = new("Frame", {
-        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5),
-        Size = UDim2.fromOffset(18, 18), BackgroundColor3 = Color3.fromRGB(235, 255, 242), ZIndex = 9,
-    }, trackBtn)
-    corner(knob, 9); stroke(knob, GC.neon, 1.5, 0)
+local scroll = mk("ScrollingFrame", { Position = UDim2.new(0, 8, 0, 42),
+    Size = UDim2.new(1, -16, 1, -50), BackgroundTransparency = 1,
+    BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.line,
+    CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y }, main)
+mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, scroll)
+mk("UIPadding", { PaddingBottom = UDim.new(0, 6), PaddingRight = UDim.new(0, 4) }, scroll)
+
+local statusLbl = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.bg,
+    BackgroundTransparency = 0.4, Font = Enum.Font.Code, TextSize = 11,
+    TextColor3 = C.sub, TextWrapped = true, Text = "",
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top }, scroll)
+crn(statusLbl, 8)
+stk(statusLbl, C.line, 1, 0.7)
+mk("UIPadding", { PaddingTop = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5),
+    PaddingLeft = UDim.new(0, 7), PaddingRight = UDim.new(0, 7) }, statusLbl)
+
+local function refreshStatus()
+    pcall(function()
+        local _, _, r = parts()
+        local ref = (r and r.Position) or GUARD_POS
+        local nt = ref and #targetsInGuard() or 0
+        local nf = ref and #fruitsNear(ref, 10) or 0
+        local gp = GUARD_POS
+            and string.format("%.0f,%.0f,%.0f", GUARD_POS.X, GUARD_POS.Y, GUARD_POS.Z)
+            or "belum"
+        local rs
+        if restUntil > 0 then
+            rs = "REST"
+        else
+            rs = string.format("%dm", math.max(0, math.floor((nextRest - os.time()) / 60)))
+        end
+        statusLbl.Text = string.format(
+            "Player: %d | Guard: %s\nTarget dekat: %d | Buah dekat: %d\nRest: %s | Config: %s\nGerak: JALAN KAKI | TP/Speed: NONE",
+            #Players:GetPlayers(), gp, nt, nf, rs,
+            folderOK and "YantoHub/" or "flat")
+    end)
+end
+
+local function startFeature(key, v)
+    if key == "lineGuard" and v then
+        if not GUARD_POS then GUARD_POS = detectGuard() end
+        task.spawn(loopGuard)
+    elseif key == "chopFarm" and v then
+        task.spawn(loopChop)
+    elseif key == "autoFeed" and v then
+        task.spawn(loopFeed)
+    elseif key == "autoHop" and v then
+        task.spawn(loopHop)
+    elseif key == "fps" then
+        if v then fpsOn() else fpsOff() end
+    elseif key == "antiAfk" then
+        if v then afkOn() else afkOff() end
+    end
+end
+
+local toggles = {}
+local function addToggle(label, key)
+    local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 36),
+        BackgroundColor3 = C.panel, BackgroundTransparency = 0.35, Text = "",
+        AutoButtonColor = false }, scroll)
+    crn(row, 9)
+    stk(row, C.line, 1, 0.65)
+    mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.new(0, 10, 0, 0),
+        Size = UDim2.new(1, -70, 1, 0), Text = label, Font = Enum.Font.GothamMedium,
+        TextSize = 13, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left }, row)
+    local st = mk("TextLabel", { BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -52, 0.5, 0),
+        Size = UDim2.fromOffset(30, 20), Font = Enum.Font.GothamBold, TextSize = 10,
+        Text = "OFF", TextColor3 = C.sub }, row)
+    local sw = mk("Frame", { AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -8, 0.5, 0), Size = UDim2.fromOffset(40, 20),
+        BackgroundColor3 = C.off }, row)
+    crn(sw, 10)
+    local kn = mk("Frame", { Position = UDim2.new(0, 3, 0.5, -7),
+        Size = UDim2.fromOffset(14, 14),
+        BackgroundColor3 = Color3.fromRGB(235, 255, 242) }, sw)
+    crn(kn, 7)
     local function apply(v)
-        v = tonumber(v) or min
+        v = v and true or false
+        TS:Create(sw, TweenInfo.new(0.15), { BackgroundColor3 = v and C.line or C.off }):Play()
+        TS:Create(kn, TweenInfo.new(0.15),
+            { Position = v and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7) }):Play()
+        st.Text = v and "ON" or "OFF"
+        st.TextColor3 = v and C.neon or C.sub
+    end
+    apply(OPT[key])
+    toggles[key] = apply
+    row.Activated:Connect(function()
+        OPT[key] = not OPT[key]
+        apply(OPT[key])
+        saveConfig()
+        startFeature(key, OPT[key])
+    end)
+end
+
+local function addSlider(label, key, min, max)
+    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 48),
+        BackgroundColor3 = C.panel, BackgroundTransparency = 0.35 }, scroll)
+    crn(row, 9)
+    stk(row, C.line, 1, 0.65)
+    mk("TextLabel", { BackgroundTransparency = 1, Position = UDim2.new(0, 10, 0, 3),
+        Size = UDim2.new(0.65, 0, 0, 18), Text = label, Font = Enum.Font.GothamMedium,
+        TextSize = 12, TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left }, row)
+    local vl = mk("TextLabel", { BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 0, 3),
+        Size = UDim2.new(0.3, 0, 0, 18), Font = Enum.Font.GothamBold, TextSize = 12,
+        TextColor3 = C.neon, TextXAlignment = Enum.TextXAlignment.Right,
+        Text = tostring(OPT[key]) }, row)
+    local trk = mk("TextButton", { Position = UDim2.new(0, 12, 0, 30),
+        Size = UDim2.new(1, -24, 0, 7), BackgroundColor3 = C.off, Text = "",
+        AutoButtonColor = false }, row)
+    crn(trk, 4)
+    local fill = mk("Frame", { Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = C.line, BorderSizePixel = 0 }, trk)
+    crn(fill, 4)
+    local knob = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(16, 16),
+        BackgroundColor3 = Color3.fromRGB(235, 255, 242) }, trk)
+    crn(knob, 8)
+    stk(knob, C.neon, 1.5, 0)
+    local function apply(v)
         local a = math.clamp((v - min) / (max - min), 0, 1)
         fill.Size = UDim2.fromScale(a, 1)
         knob.Position = UDim2.fromScale(a, 0.5)
         vl.Text = tostring(v)
     end
-    addSync(key, apply)
-    apply(getOpt(key, min))
+    apply(OPT[key])
     local dragging = false
     local function fromX(x)
-        local a = math.clamp((x - trackBtn.AbsolutePosition.X) / trackBtn.AbsoluteSize.X, 0, 1)
-        local raw = min + (max - min) * a
-        local v = math.floor(raw / step + 0.5) * step
-        if v ~= OPT[key] then setOpt(key, v) end
+        local a = math.clamp((x - trk.AbsolutePosition.X) / trk.AbsoluteSize.X, 0, 1)
+        local v = math.floor(min + (max - min) * a + 0.5)
+        if v ~= OPT[key] then
+            OPT[key] = v
+            apply(v)
+            saveConfig()
+        end
     end
-    u(trackBtn.InputBegan:Connect(function(i)
+    trk.InputBegan:Connect(function(i)
         if i.UserInputType == Enum.UserInputType.MouseButton1
-        or i.UserInputType == Enum.UserInputType.Touch then
+            or i.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            if row.Parent and row.Parent:IsA("ScrollingFrame") then row.Parent.ScrollingEnabled = false end
+            scroll.ScrollingEnabled = false
             fromX(i.Position.X)
         end
-    end))
-    u(UserInputService.InputChanged:Connect(function(i)
-        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
-        or i.UserInputType == Enum.UserInputType.Touch) then fromX(i.Position.X) end
-    end))
-    u(UserInputService.InputEnded:Connect(function(i)
-        if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1
-        or i.UserInputType == Enum.UserInputType.Touch) then
-            dragging = false
-            if row.Parent and row.Parent:IsA("ScrollingFrame") then row.Parent.ScrollingEnabled = true end
-        end
-    end))
-end
-
-local function Button(page, label, callback)
-    local b = new("TextButton", {
-        Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = GC.line, BackgroundTransparency = 0.55,
-        Text = label, Font = Enum.Font.GothamBold, TextSize = 14, TextColor3 = GC.text,
-        AutoButtonColor = false, ZIndex = 6,
-    }, page)
-    corner(b, 10); stroke(b, GC.neon, 1, 0.4)
-    b.Activated:Connect(function()
-        tw(b, 0.08, { BackgroundTransparency = 0.25 })
-        task.delay(0.1, function() tw(b, 0.15, { BackgroundTransparency = 0.55 }) end)
-        task.spawn(pcall, callback)
     end)
-    return b
+    UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            fromX(i.Position.X)
+        end
+    end)
+    UIS.InputEnded:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1
+            or i.UserInputType == Enum.UserInputType.Touch) then
+            dragging = false
+            scroll.ScrollingEnabled = true
+        end
+    end)
 end
 
--- TAB MAIN
-Section(PMain, "Status Fitur")
-local chipsFrame = new("Frame", {
-    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundTransparency = 1, ZIndex = 6,
-}, PMain)
-new("UIGridLayout", {
-    CellSize = UDim2.new(0.3333, -5, 0, 28), CellPadding = UDim2.fromOffset(6, 6),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-}, chipsFrame)
-local chips = {}
-local chipDefs = {
-    { "Smart", "smartFarm" }, { "Chop", "autoChop" }, { "Fruit", "collectFruit" },
-    { "Equip", "equipBest" }, { "Base", "upgradeBase" }, { "Train", "upgradeTrainer" },
-    { "Dodge", "autoDodge" }, { "ATrain", "autoTrain" }, { "FPS", "fps" },
-}
-for idx, d in ipairs(chipDefs) do
-    local chip = new("Frame", {
-        BackgroundColor3 = GC.panel, BackgroundTransparency = 0.4, LayoutOrder = idx, ZIndex = 6,
-    }, chipsFrame)
-    corner(chip, 8); stroke(chip, GC.line, 1, 0.7)
-    local dot = new("Frame", {
-        Position = UDim2.new(0, 8, 0.5, -4), Size = UDim2.fromOffset(8, 8),
-        BackgroundColor3 = GC.off, ZIndex = 7,
-    }, chip)
-    corner(dot, 4)
-    new("TextLabel", {
-        BackgroundTransparency = 1, Position = UDim2.new(0, 22, 0, 0),
-        Size = UDim2.new(1, -24, 1, 0), Text = d[1], Font = Enum.Font.GothamMedium,
-        TextSize = 12, TextColor3 = GC.text, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 7,
-    }, chip)
-    chips[d[2]] = dot
+local function addButton(label, fn, col)
+    local b = mk("TextButton", { Size = UDim2.new(1, 0, 0, 34),
+        BackgroundColor3 = col or C.line, BackgroundTransparency = 0.5, Text = label,
+        Font = Enum.Font.GothamBold, TextSize = 13, TextColor3 = C.text,
+        AutoButtonColor = false }, scroll)
+    crn(b, 9)
+    stk(b, C.neon, 1, 0.4)
+    b.Activated:Connect(function()
+        task.spawn(function() pcall(fn) end)
+    end)
 end
 
-Section(PMain, "Kontrol Utama")
-Toggle(PMain, "Smart Farm (All-in-One)", "smartFarm")
-Toggle(PMain, "Auto Chop (Multi-Zone)", "autoChop")
-Toggle(PMain, "Collect Fruit", "collectFruit")
-
-Section(PMain, "Info")
-local dbg = new("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-    BackgroundColor3 = GC.bg, BackgroundTransparency = 0.5, Font = Enum.Font.Code,
-    TextSize = 11, TextColor3 = GC.sub, TextWrapped = true,
-    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-    Text = "", ZIndex = 6,
-}, PMain)
-corner(dbg, 8); stroke(dbg, GC.line, 1, 0.75)
-new("UIPadding", { PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
-    PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }, dbg)
-
-refreshStatus = function()
-    for key, dot in pairs(chips) do
-        dot.BackgroundColor3 = OPT[key] and GC.neon or GC.off
-    end
-    local cz = ZONE_LIST[currentFarmZoneIndex] or "?"
-    local homeStr = HOME_POS and string.format("%.0f,%.0f,%.0f", HOME_POS.X, HOME_POS.Y, HOME_POS.Z) or "..."
-    local trainStr = TRAINING_POS and "OK" or "scan"
-    local fpsStr = "N/A"
-    pcall(function() fpsStr = tostring(math.floor(Stats.PerformanceStats.Framerate:GetValue())) end)
-    dbg.Text = string.format(
-        "Range: %s → %s | Cur: %s\nCollect: %s | Fruits: %d\nSpeed: %d | FPS: %s\nHome: %s | Train: %s | Swing: %s",
-        selectedZoneStart, selectedZoneEnd, cz, selectedCollectZone,
-        countAvailableFruits(selectedCollectZone), TWEEN_SPEED, fpsStr,
-        homeStr, trainStr, tostring(autoSwingActivated))
-end
-
--- TAB FARMING
-Section(PFarm, "Zone & Kecepatan")
-Dropdown(PFarm, "Zone Start", "zoneStart", ZONE_LIST, "Zone1")
-Dropdown(PFarm, "Zone End", "zoneEnd", ZONE_LIST, "Zone1")
-Slider(PFarm, "Tween Speed", "speed", 10, 100)
-
-Section(PFarm, "Upgrade Otomatis")
-Toggle(PFarm, "Equip Best Pets", "equipBest")
-Toggle(PFarm, "Upgrade Base", "upgradeBase")
-Toggle(PFarm, "Upgrade Trainer", "upgradeTrainer")
-
--- TAB COLLECTION
-Section(PColl, "Buah")
-Dropdown(PColl, "Collect Zone", "collectZone", ZONE_LIST, "Zone1")
-Toggle(PColl, "Collect Fruit", "collectFruit")
-
-Section(PColl, "Training & Defense")
-Toggle(PColl, "Auto Train (Strength)", "autoTrain")
-Toggle(PColl, "Auto Dodge PvP", "autoDodge")
-
--- TAB SETTINGS
-Section(PSet, "Performa")
-Toggle(PSet, "FPS Boost (Anti Panas)", "fps")
-
-Section(PSet, "Server (Max 7 Player)")
-Button(PSet, "🌐 Hop Server (≤7 Players)", function() hopToBestServer() end)
-
-Section(PSet, "Umum")
-Button(PSet, "Matikan Semua Fitur", function()
-    for _, k in ipairs({ "smartFarm", "autoChop", "collectFruit", "equipBest",
-        "upgradeBase", "upgradeTrainer", "autoDodge", "autoTrain" }) do
-        setOpt(k, false)
+addButton("📍 Set Guard Spot (posisi sekarang)", function()
+    GUARD_POS = detectGuard()
+    saveConfig()
+end)
+addToggle("🛡️ Line Guard (bonk + buah dekat)", "lineGuard")
+addToggle("🪓 Chop Farm (multi-zone)", "chopFarm")
+addToggle("👊 Bonk Semua Player", "bonkAll")
+addToggle("🥚 Auto Feed Telur", "autoFeed")
+addToggle("🌐 Auto Hop (server sepi)", "autoHop")
+addToggle("😴 Anti-AFK", "antiAfk")
+addToggle("⚡ FPS Boost", "fps")
+addSlider("Guard Radius", "guardRadius", 5, 30)
+addSlider("Skip Carrier %", "skipPct", 0, 60)
+addSlider("Hop Kalau Player <=", "hopBelow", 2, 8)
+addSlider("Chop Dari Zona", "chopStart", 1, 15)
+addSlider("Chop Sampai Zona", "chopEnd", 1, 15)
+addButton("🎁 Redeem Kode Sekarang", function() redeemCodes() end)
+addButton("⏸️ Matikan Semua Farm", function()
+    OPT.lineGuard = false
+    OPT.chopFarm = false
+    OPT.autoFeed = false
+    saveConfig()
+    for _, key in ipairs({ "lineGuard", "chopFarm", "autoFeed" }) do
+        if toggles[key] then toggles[key](false) end
     end
 end)
-Button(PSet, "— Minimize Panel", function() showMain(false) end)
-local unload = Button(PSet, "✕ Hapus UI (logic tetap jalan)", function()
-    uiAlive = false
-    for _, c in ipairs(uiConns) do pcall(function() c:Disconnect() end) end
-    pcall(function() Gui:Destroy() end)
-    print("[YantoHub] UI dihapus. Logic tetap aktif.")
-end)
-unload.BackgroundColor3 = GC.bad
-stroke(unload, GC.bad, 1, 0.3)
-new("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
-    Text = "YantoHub Galaxy v6.1\nGeser header untuk memindahkan panel",
-    Font = Enum.Font.Gotham, TextSize = 11, TextColor3 = GC.sub, TextWrapped = true, ZIndex = 6,
-}, PSet)
-
--- Start UI
-refreshStatus()
-task.spawn(function()
-    while uiAlive do
-        task.wait(1)
-        if uiAlive then pcall(refreshStatus) end
-    end
-end)
-selectTab("Main")
-tw(scaleUI, 0.25, { Scale = 1 })
-
---================================================================
--- CLEANUP
---================================================================
-env.__YantoChopCleanup = function()
+addButton("✕ Hapus UI", function()
     alive = false
-    uiAlive = false
-    pcall(function() disableFPSBooster() end)
-    for _, c in ipairs(uiConns) do pcall(function() c:Disconnect() end) end
-    for i = #conns, 1, -1 do
-        pcall(function() conns[i]:Disconnect() end)
-        conns[i] = nil
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    pcall(fpsOff)
+    pcall(afkOff)
+    saveConfig()
+    pcall(function() gui:Destroy() end)
+end, C.bad)
+
+task.spawn(function()
+    while alive do
+        task.wait(1)
+        refreshStatus()
     end
-    pcall(function() unlockCharacter() end)
-    pcall(function() Gui:Destroy() end)
+end)
+
+--================ AUTO START DARI CONFIG ================
+task.spawn(function()
+    task.wait(3)
+    if OPT.antiAfk then afkOn() end
+    if OPT.fps then fpsOn() end
+    pcall(redeemCodes)
+    if OPT.lineGuard then
+        if not GUARD_POS then GUARD_POS = detectGuard() end
+        task.spawn(loopGuard)
+    end
+    if OPT.chopFarm then task.spawn(loopChop) end
+    if OPT.autoFeed then task.spawn(loopFeed) end
+    if OPT.autoHop then task.spawn(loopHop) end
+end)
+
+-- simpan periodik tiap 60 detik + saat respawn
+task.spawn(function()
+    while alive do
+        task.wait(60)
+        if alive and os.time() - lastSave >= 55 then saveConfig() end
+    end
+end)
+track(LP.CharacterAdded:Connect(function()
+    task.wait(2)
+    if alive then
+        saveConfig()
+        if OPT.antiAfk then afkOn() end
+    end
+end))
+
+--================ CLEANUP ================
+env.__YantoHubCleanup = function()
+    alive = false
+    pcall(fpsOff)
+    pcall(afkOff)
+    saveConfig()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    pcall(function() gui:Destroy() end)
 end
 
-print("[YantoChopHub v6.1 GALAXY] Ready. Server hop max 7 players. UI Galaxy loaded.")
+print("[YantoHub v8.0 META] Config: " .. (folderOK and "YantoHub/" or "flat")
+    .. " | Legal movement only. No TP/Speed/Fly.")
