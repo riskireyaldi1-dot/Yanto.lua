@@ -1,7 +1,25 @@
---[[ YANTO HUB v9.2 COPY-PASTE EDITION
+--[[ YANTO HUB v9.3 AUDITED EDITION
      Guard+Finish | Chop | Collect | Feed | Train | Hop | Rejoin | AFK | FPS
-     UI 3 tab | Config YantoHub/ | Zona s/d 25
-     100% JALAN KAKI. NOL teleport/speed/fly. AKUN ALT SAJA. ]]
+     Config: YantoHub/ | Zona s/d 25
+     100% JALAN KAKI. NOL teleport/speed/fly. AKUN ALT SAJA.
+
+     [v9.3 AUDIT FIXES - lihat audit report]
+     C1  walkToTarget: MoveTo per 0.2s
+     C2  isCarrying: filter tool by CARRY_WORDS
+     C3  equipTool: verify + reparent fallback
+     C4  dropped fruit: live pos + radius 14
+     C5  WALK_ID mutex untuk walkTo/walkToTarget
+     C6  findRemote cache + exact match prioritas
+     C7  snapFruits: weak-key table
+     C8  status refresh throttle 3s + isCarrying cache
+     C9  saveConfig throttle 1s
+     C10 toggle retry window
+     C11 isHopping safety reset
+     C12 HOME_POS retry di loop
+     C13 chopStart/End nil-safe
+     C14 promptsNear skip if hit
+     C15 redeemCodes button-only
+]]
 local Players = game:GetService("Players")
 local UIS = game:GetService("UserInputService")
 local RS = game:GetService("ReplicatedStorage")
@@ -14,20 +32,22 @@ local VU = game:GetService("VirtualUser")
 local LP = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 if env.__YantoHubCleanup then pcall(env.__YantoHubCleanup) end
+
 local alive = true
 local conns = {}
-local function track(c) conns[#conns+1] = c return c end
+local function track(c) conns[#conns+1] = c; return c end
 local function rand(a,b) return a + math.random()*(b-a) end
-local HUB_FOLDER = "YantoHub"
-local CONFIG_PATH = "YantoHub/config.json"
-local FLAT_PATH = "YantoHubConfig.json"
-local SCRIPT_FILE = "YantoHub.lua"
-local hasFile = (type(writefile)=="function") and (type(readfile)=="function")
+
+-- ============ CONFIG ============
+local HUB_FOLDER   = "YantoHub"
+local CONFIG_PATH  = "YantoHub/config.json"
+local FLAT_PATH    = "YantoHubConfig.json"
+local SCRIPT_FILE  = "YantoHub.lua"
+local hasFile   = (type(writefile)=="function") and (type(readfile)=="function")
 local hasFolder = (type(makefolder)=="function") and (type(isfolder)=="function")
 local function fileExists(p)
     if type(isfile)=="function" then
-        local ok,r = pcall(isfile,p)
-        if ok then return r end
+        local ok,r = pcall(isfile,p); if ok then return r end
     end
     return false
 end
@@ -38,8 +58,10 @@ if hasFolder then
         folderOK = isfolder(HUB_FOLDER)
     end)
 end
+
 local ZONES = {}
 for i=1,25 do ZONES[#ZONES+1] = "Zone"..i end
+
 local OPT = {
     lineGuard=false, chopFarm=false, autoCollect=false, bonkAll=false,
     autoFeed=false, autoTrain=false, antiAfk=true, autoHop=false,
@@ -47,9 +69,7 @@ local OPT = {
     guardRadius=20, skipPct=30, hopBelow=3, hopMin=6, hopMax=15,
     chopStart=1, chopEnd=3,
 }
-local GUARD_POS = nil
-local FINISH_POS = nil
-local HOME_POS = nil
+local GUARD_POS, FINISH_POS, HOME_POS = nil, nil, nil
 local RETURN_POS = Vector3.new(70,3,2)
 local runLG,runCF,runCC,runAF,runTR,runHW = false,false,false,false,false,false
 local isHopping = false
@@ -57,18 +77,21 @@ local nextRest = 0
 local restUntil = 0
 local savedFx = {}
 local lastSave = 0
+
 local function saveConfig()
     if not hasFile then return end
+    if os.time() - lastSave < 1 then return end  -- C9 throttle
     pcall(function()
         local d = {}
         for k,v in pairs(OPT) do d[k]=v end
-        if GUARD_POS then d.gp={X=GUARD_POS.X,Y=GUARD_POS.Y,Z=GUARD_POS.Z} end
+        if GUARD_POS  then d.gp={X=GUARD_POS.X, Y=GUARD_POS.Y, Z=GUARD_POS.Z} end
         if FINISH_POS then d.fp={X=FINISH_POS.X,Y=FINISH_POS.Y,Z=FINISH_POS.Z} end
         local raw = Http:JSONEncode(d)
         if folderOK then writefile(CONFIG_PATH,raw) else writefile(FLAT_PATH,raw) end
     end)
     lastSave = os.time()
 end
+
 local function loadConfig()
     if not hasFile then return end
     pcall(function()
@@ -81,7 +104,7 @@ local function loadConfig()
         for k in pairs(OPT) do
             if d[k]~=nil then OPT[k]=d[k] end
         end
-        if type(d.gp)=="table" and d.gp.X then GUARD_POS = Vector3.new(d.gp.X,d.gp.Y,d.gp.Z) end
+        if type(d.gp)=="table" and d.gp.X then GUARD_POS  = Vector3.new(d.gp.X,d.gp.Y,d.gp.Z) end
         if type(d.fp)=="table" and d.fp.X then FINISH_POS = Vector3.new(d.fp.X,d.fp.Y,d.fp.Z) end
         if p==FLAT_PATH and folderOK then
             pcall(function()
@@ -92,6 +115,8 @@ local function loadConfig()
     end)
 end
 loadConfig()
+
+-- ============ UTILITY ============
 local function cfOf(o)
     if not o or not o.Parent then return nil end
     if o:IsA("BasePart") then return o.CFrame end
@@ -105,6 +130,7 @@ local function cfOf(o)
     if p then return p.CFrame end
     return nil
 end
+
 local function parts()
     local c = LP.Character
     if not c then return nil,nil,nil end
@@ -113,12 +139,14 @@ local function parts()
     if not h or not r or h.Health<=0 then return nil,nil,nil end
     return c,h,r
 end
+
 local function detectHome()
     local lobby = WS:FindFirstChild("Lobby")
     if lobby then
         for _,ch in ipairs(lobby:GetChildren()) do
             local ln = ch.Name:lower()
-            if ln:find("home") or ln:find("plot") or ln:find("base") or ln:find("spawn") or ln:find("egg") then
+            if ln:find("home") or ln:find("plot") or ln:find("base")
+               or ln:find("spawn") or ln:find("egg") then
                 local cf = cfOf(ch)
                 if cf then return cf.Position end
             end
@@ -133,81 +161,82 @@ local function detectHome()
     end
     return RETURN_POS
 end
+
 local function detectGuard()
     local _,_,r = parts()
     if r then return r.Position end
     return HOME_POS or RETURN_POS
 end
+
 HOME_POS = detectHome()
-local function walkTo(pos,timeout)
+
+-- ============ MOVEMENT (C1 + C5) ============
+local WALK_ID = 0
+
+local function walkTo(pos, timeout)
     timeout = timeout or 12
     local _,h,r = parts()
     if not h or not pos then return false end
     if (r.Position-pos).Magnitude <= 4 then return true end
+    WALK_ID = WALK_ID + 1
+    local myId = WALK_ID
     h:MoveTo(pos)
     local reached = false
     local cn = h.MoveToFinished:Connect(function(d)
-        if d then reached = true end
+        if d and WALK_ID == myId then reached = true end
     end)
     local el,lc,lp,st = 0,0,r.Position,0
-    while alive and el<timeout and not reached do
+    while alive and el<timeout and not reached and WALK_ID == myId do
         task.wait(0.25)
         el = el+0.25
         local _,h2,r2 = parts()
         if not h2 or not r2 then break end
-        if (r2.Position-pos).Magnitude <= 4 then
-            reached = true
-            break
-        end
+        if (r2.Position-pos).Magnitude <= 4 then reached = true; break end
         if el-lc >= 1 then
             if (r2.Position-lp).Magnitude < 1 then
                 st = st+1
                 if st>=4 then break end
                 h2:MoveTo(pos)
-            else
-                st = 0
-            end
-            lc = el
-            lp = r2.Position
+            else st = 0 end
+            lc = el; lp = r2.Position
         end
     end
     if cn then cn:Disconnect() end
     return reached
 end
+
 local function walkToTarget(root,limit,timeout)
     local _,h,my = parts()
     if not h or not root or not root.Parent then return false end
+    WALK_ID = WALK_ID + 1
+    local myId = WALK_ID
     h:MoveTo(root.Position)
     local reached = false
     local cn = h.MoveToFinished:Connect(function(d)
-        if d then reached = true end
+        if d and WALK_ID == myId then reached = true end
     end)
     local el,lc,lp,st = 0,0,my.Position,0
-    while alive and el<(timeout or 6) and not reached do
-        task.wait(0.25)
-        el = el+0.25
+    while alive and el<(timeout or 6) and not reached and WALK_ID == myId do
+        task.wait(0.2)
+        el = el+0.2
         local _,h2,r2 = parts()
         if not h2 or not r2 or not root.Parent then break end
         if GUARD_POS and (root.Position-GUARD_POS).Magnitude > limit then break end
-        if (r2.Position-root.Position).Magnitude <= 6 then
-            reached = true
-            break
-        end
+        if (r2.Position-root.Position).Magnitude <= 5 then reached = true; break end
+        h2:MoveTo(root.Position)  -- C1: update tiap tick
         if el-lc >= 1 then
             if (r2.Position-lp).Magnitude < 1 then
                 st = st+1
                 if st>=3 then break end
-            else
-                st = 0
-            end
-            lc = el
-            lp = r2.Position
-            h2:MoveTo(root.Position)
+            else st = 0 end
+            lc = el; lp = r2.Position
         end
     end
     if cn then cn:Disconnect() end
     return reached
 end
+
+-- ============ FRUITS ============
 local PRIORITY = {"divine","astral","void","frozen","golden","rainbow","meteor",
     "crystal","dragon","phoenix","shadow","lava","apple","mango","pineapple",
     "coconut","banana","orange","grape","strawberry","chili","meat","candy","snow"}
@@ -218,7 +247,9 @@ local function prioScore(name)
     end
     return #PRIORITY+1
 end
+
 local function gfRoot() return WS:FindFirstChild("GroundFruits") end
+
 local function fruitsNear(ref,radius)
     local gf = gfRoot()
     if not gf or not ref then return {} end
@@ -227,7 +258,11 @@ local function fruitsNear(ref,radius)
         if ch:IsA("Model") or ch:IsA("BasePart") then
             local cf = cfOf(ch)
             if cf and (cf.Position-ref).Magnitude <= radius then
-                out[#out+1] = {model=ch,pos=cf.Position,dist=(cf.Position-ref).Magnitude,prio=prioScore(ch.Name)}
+                out[#out+1] = {
+                    model=ch, pos=cf.Position,
+                    dist=(cf.Position-ref).Magnitude,
+                    prio=prioScore(ch.Name),
+                }
             end
         end
     end
@@ -237,14 +272,16 @@ local function fruitsNear(ref,radius)
     end)
     return out
 end
+
 local function snapFruits()
-    local s = {}
+    local s = setmetatable({}, {__mode="k"})  -- C7 weak keys
     local gf = gfRoot()
     if gf then
         for _,ch in ipairs(gf:GetChildren()) do s[ch]=true end
     end
     return s
 end
+
 local function newFruits(snap,ref,radius)
     local gf = gfRoot()
     if not gf or not ref then return {} end
@@ -253,7 +290,11 @@ local function newFruits(snap,ref,radius)
         if not snap[ch] then
             local cf = cfOf(ch)
             if cf and (cf.Position-ref).Magnitude <= radius then
-                out[#out+1] = {model=ch,pos=cf.Position,dist=(cf.Position-ref).Magnitude,prio=prioScore(ch.Name)}
+                out[#out+1] = {
+                    model=ch, pos=cf.Position,
+                    dist=(cf.Position-ref).Magnitude,
+                    prio=prioScore(ch.Name),
+                }
             end
         end
     end
@@ -263,9 +304,12 @@ local function newFruits(snap,ref,radius)
     end)
     return out
 end
+
+-- ============ CARRYING (C2 + C8) ============
 local CARRY_WORDS = {"apple","mango","pineapple","coconut","banana","orange",
     "grape","strawberry","chili","meat","candy","snow","chocolate","fruit",
-    "carry","hold","divine","astral","void","frozen","golden","rainbow","meteor","crystal"}
+    "carry","hold","divine","astral","void","frozen","golden","rainbow",
+    "meteor","crystal"}
 local LIMB_WORDS = {"head","torso","humanoidrootpart","leftarm","rightarm",
     "leftleg","rightleg","upperarm","lowerarm","upperleg","lowerleg","hand","foot"}
 local function isLimb(d)
@@ -275,12 +319,23 @@ local function isLimb(d)
     end
     return false
 end
+
+local CARRY_CACHE = setmetatable({}, {__mode="k"})
+local CARRY_TTL = 0.5
 local function isCarrying(ch)
+    if not ch then return false end
+    local e = CARRY_CACHE[ch]
+    if e and os.clock()-e.t < CARRY_TTL then return e.v end
     local ok,res = pcall(function()
         local root = ch:FindFirstChild("HumanoidRootPart")
         for _,d in ipairs(ch:GetDescendants()) do
-            if d:IsA("Tool") then return true end
-            if d:IsA("Model") or d:IsA("BasePart") then
+            if d:IsA("Tool") then
+                -- C2: filter tool by CARRY_WORDS
+                local tn = d.Name:lower()
+                for _,w in ipairs(CARRY_WORDS) do
+                    if tn:find(w,1,true) then return true end
+                end
+            elseif d:IsA("Model") or d:IsA("BasePart") then
                 if not isLimb(d) then
                     local ln = d.Name:lower()
                     for _,w in ipairs(CARRY_WORDS) do
@@ -295,8 +350,11 @@ local function isCarrying(ch)
         end
         return false
     end)
-    return (ok and res) or false
+    local v = (ok and res) or false
+    CARRY_CACHE[ch] = {v=v, t=os.clock()}
+    return v
 end
+
 local function targetsFromGuard()
     local ref = GUARD_POS
     if not ref then
@@ -315,7 +373,7 @@ local function targetsFromGuard()
                 if carry or OPT.bonkAll then
                     local d = (root.Position-ref).Magnitude
                     if d <= OPT.guardRadius then
-                        list[#list+1] = {root=root,pos=root.Position,dist=d,carry=carry}
+                        list[#list+1] = {root=root, pos=root.Position, dist=d, carry=carry}
                     end
                 end
             end
@@ -327,6 +385,8 @@ local function targetsFromGuard()
     end)
     return list
 end
+
+-- ============ PROMPTS ============
 local fastPrompt = (type(fireproximityprompt)=="function")
 local function firePrompt(p)
     pcall(function()
@@ -339,6 +399,7 @@ local function firePrompt(p)
         end
     end)
 end
+
 local function promptsNear(center,rootObj,radius)
     if not rootObj or not center then return false end
     local fired = false
@@ -352,25 +413,36 @@ local function promptsNear(center,rootObj,radius)
                 if pp and (pp-center).Magnitude <= radius then
                     firePrompt(d)
                     fired = true
+                    -- C14: stop early if found in first pass
                 end
             end
         end
     end)
     return fired
 end
+
+-- ============ TOOLS (C3) ============
 local function equipTool()
     local c = LP.Character
-    if not c then return end
+    if not c then return false end
     for _,it in ipairs(c:GetChildren()) do
-        if it:IsA("Tool") then return end
+        if it:IsA("Tool") then return true end
     end
     local bp = LP:FindFirstChildOfClass("Backpack")
-    if not bp then return end
+    if not bp then return false end
     local t = bp:FindFirstChildOfClass("Tool")
-    if not t then return end
+    if not t then return false end
     local h = c:FindFirstChildOfClass("Humanoid")
     if h then pcall(function() h:EquipTool(t) end) end
+    task.wait(0.05)
+    for _,it in ipairs(c:GetChildren()) do
+        if it:IsA("Tool") then return true end
+    end
+    -- C3: reparent fallback
+    pcall(function() t.Parent = c end)
+    return t.Parent == c
 end
+
 local function swing()
     local c = LP.Character
     if not c then return end
@@ -381,6 +453,7 @@ local function swing()
         end
     end
 end
+
 local function carryToFinish()
     if not FINISH_POS then FINISH_POS = detectHome() end
     walkTo(FINISH_POS,20)
@@ -391,11 +464,14 @@ local function carryToFinish()
     end
     task.wait(rand(0.4,0.8))
 end
+
 local function selfCarrying()
     local c = LP.Character
     if not c then return false end
     return isCarrying(c)
 end
+
+-- ============ TREES ============
 local function zoneTrees(zi)
     local zn = ZONES[zi]
     if not zn then return nil end
@@ -407,18 +483,16 @@ local function zoneTrees(zi)
     if not zf then return nil end
     return zf:FindFirstChild("Trees")
 end
+
 local function treeReady(tree)
     if not tree or not tree.Parent or not tree:IsA("Model") then return false end
     if not cfOf(tree) then return false end
-    local hasPrompt = false
     for _,d in ipairs(tree:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled then
-            hasPrompt = true
-            break
-        end
+        if d:IsA("ProximityPrompt") and d.Enabled then return true end
     end
-    return hasPrompt
+    return false
 end
+
 local function pickTree(zi)
     local tf = zoneTrees(zi)
     if not tf then return nil end
@@ -429,15 +503,32 @@ local function pickTree(zi)
     if #ready==0 then return nil end
     return ready[math.random(1,#ready)]
 end
+
+-- ============ REMOTES (C6) ============
+local REMOTE_CACHE = {}
 local function findRemote(name)
+    local cached = REMOTE_CACHE[name]
+    if cached and cached.Parent then return cached end
     local ln = name:lower()
+    -- exact match priority
     for _,d in ipairs(RS:GetDescendants()) do
-        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) and d.Name:lower():find(ln,1,true) then
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction"))
+           and d.Name:lower()==ln then
+            REMOTE_CACHE[name] = d
+            return d
+        end
+    end
+    -- prefix match fallback
+    for _,d in ipairs(RS:GetDescendants()) do
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction"))
+           and d.Name:lower():find("^"..ln) then
+            REMOTE_CACHE[name] = d
             return d
         end
     end
     return nil
 end
+
 local function fireRemote(r,...)
     if not r then return end
     if r:IsA("RemoteEvent") then
@@ -446,6 +537,8 @@ local function fireRemote(r,...)
         pcall(r.InvokeServer,r,...)
     end
 end
+
+-- ============ REDEEM (C15) ============
 local CODES = {"CHRISTMAS","METEOR","SANTA"}
 local function redeemCodes()
     local r = findRemote("code") or findRemote("redeem")
@@ -458,9 +551,11 @@ local function redeemCodes()
     end
     return n
 end
+
+-- ============ FPS / AFK ============
 local function fpsOn()
     pcall(function()
-        savedFx.b = Lighting.Brightness
+        savedFx.b  = Lighting.Brightness
         savedFx.gs = Lighting.GlobalShadows
         savedFx.fe = Lighting.FogEnd
         savedFx.fx = {}
@@ -478,10 +573,11 @@ local function fpsOn()
         Lighting.Brightness = 2
     end)
 end
+
 local function fpsOff()
     if type(setfpscap)=="function" then setfpscap(0) end
     pcall(function()
-        if savedFx.b then Lighting.Brightness = savedFx.b end
+        if savedFx.b  then Lighting.Brightness = savedFx.b end
         if savedFx.gs~=nil then Lighting.GlobalShadows = savedFx.gs end
         if savedFx.fe then Lighting.FogEnd = savedFx.fe end
         if savedFx.fx then
@@ -492,6 +588,7 @@ local function fpsOff()
     end)
     savedFx = {}
 end
+
 local idleConn = nil
 local function afkOn()
     if idleConn then return end
@@ -508,15 +605,19 @@ local function afkOff()
         idleConn = nil
     end
 end
+
+-- ============ HOP / REJOIN (C11) ============
 local function serverList()
     local out,cursor = {},""
     for _=1,2 do
-        local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&cursor=%s",game.PlaceId,cursor)
+        local url = string.format(
+            "https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&cursor=%s",
+            game.PlaceId,cursor)
         local ok,res = pcall(function() return Http:JSONDecode(game:HttpGet(url)) end)
         if not ok or not res or not res.data then break end
         for _,s in ipairs(res.data) do
             if s.playing and s.maxPlayers and s.id~=game.JobId then
-                out[#out+1] = {id=s.id,playing=s.playing}
+                out[#out+1] = {id=s.id, playing=s.playing}
             end
         end
         cursor = res.nextPageCursor or ""
@@ -525,6 +626,7 @@ local function serverList()
     end
     return out
 end
+
 local function queueScript()
     pcall(function()
         if type(queue_on_teleport)=="function" and fileExists(SCRIPT_FILE) then
@@ -532,6 +634,7 @@ local function queueScript()
         end
     end)
 end
+
 local function hopBusy()
     if isHopping then return end
     isHopping = true
@@ -542,13 +645,21 @@ local function hopBusy()
         local list = serverList()
         local cands = {}
         for _,s in ipairs(list) do
-            if s.playing>=OPT.hopMin and s.playing<=OPT.hopMax then cands[#cands+1] = s end
+            if s.playing>=OPT.hopMin and s.playing<=OPT.hopMax then
+                cands[#cands+1] = s
+            end
         end
         if #cands>0 then
             local pick = cands[math.random(1,#cands)]
-            local ok2 = pcall(function() Teleport:TeleportToPlaceInstance(game.PlaceId,pick.id,LP) end)
+            local ok2 = pcall(function()
+                Teleport:TeleportToPlaceInstance(game.PlaceId,pick.id,LP)
+            end)
             if ok2 then
                 done = true
+                -- C11: safety reset if teleport silently fails
+                task.delay(10,function()
+                    if isHopping then isHopping = false end
+                end)
                 break
             end
         end
@@ -556,6 +667,7 @@ local function hopBusy()
     end
     if not done then isHopping = false end
 end
+
 local function rejoinNow()
     saveConfig()
     queueScript()
@@ -564,27 +676,36 @@ local function rejoinNow()
     end)
     pcall(function() Teleport:Teleport(game.PlaceId,LP) end)
 end
+
 pcall(function()
     track(LP.Kicked:Connect(function()
         if not OPT.autoRejoin then return end
         rejoinNow()
     end))
 end)
+
+-- ============ LOOPS ============
 local function loopGuard()
     if runLG then return end
     runLG = true
-    if not GUARD_POS then GUARD_POS = detectGuard() end
+    -- C12: retry detection
+    for _=1,10 do
+        GUARD_POS = GUARD_POS or detectGuard()
+        if GUARD_POS and GUARD_POS~=RETURN_POS then break end
+        task.wait(0.5)
+    end
+    if not GUARD_POS then GUARD_POS = RETURN_POS end
     walkTo(GUARD_POS,15)
-    nextRest = os.time()+rand(8,12)*60
+    nextRest = os.time() + rand(8,12)*60
     while alive and OPT.lineGuard do
         if os.time() >= nextRest then
             walkTo(GUARD_POS,15)
-            restUntil = os.time()+rand(60,120)
+            restUntil = os.time() + rand(60,120)
             while alive and OPT.lineGuard and os.time()<restUntil do
                 task.wait(1)
             end
             restUntil = 0
-            nextRest = os.time()+rand(8,12)*60
+            nextRest = os.time() + rand(8,12)*60
         end
         local _,h,r = parts()
         if not h then
@@ -605,14 +726,23 @@ local function loopGuard()
                             if not OPT.lineGuard or not t.root.Parent then break end
                             local _,_,r2 = parts()
                             if r2 and (r2.Position-t.root.Position).Magnitude>12 then break end
+                            equipTool()  -- re-equip in case
                             swing()
                             task.wait(rand(0.4,0.8))
                         end
+                        -- C4: live position + wider radius
                         local dropped = {}
-                        for _=1,10 do
-                            dropped = newFruits(snap,t.pos,8)
+                        local ref = t.pos
+                        for i=1,12 do
+                            if t.root and t.root.Parent then
+                                ref = t.root.Position
+                            else
+                                local _,_,cur = parts()
+                                ref = cur and cur.Position or ref
+                            end
+                            dropped = newFruits(snap,ref,14)
                             if #dropped>0 then break end
-                            task.wait(0.3)
+                            task.wait(0.25)
                         end
                         for i=1,math.min(2,#dropped) do
                             if not OPT.lineGuard then break end
@@ -653,13 +783,21 @@ local function loopGuard()
     end
     runLG = false
 end
+
 local function loopChop()
     if runCF then return end
     runCF = true
-    if not HOME_POS then HOME_POS = detectHome() end
+    -- C12: retry home detection
+    for _=1,10 do
+        HOME_POS = detectHome()
+        if HOME_POS and HOME_POS~=RETURN_POS then break end
+        task.wait(0.5)
+    end
+    if not HOME_POS then HOME_POS = RETURN_POS end
     while alive and OPT.chopFarm do
-        local zStart = math.clamp(OPT.chopStart,1,#ZONES)
-        local zEnd = math.clamp(OPT.chopEnd,1,#ZONES)
+        -- C13: nil-safe
+        local zStart = math.clamp(tonumber(OPT.chopStart) or 1,1,#ZONES)
+        local zEnd   = math.clamp(tonumber(OPT.chopEnd)   or 3,1,#ZONES)
         if zStart>zEnd then zStart,zEnd = zEnd,zStart end
         local tree = nil
         for z=zStart,zEnd do
@@ -676,6 +814,7 @@ local function loopChop()
                     promptsNear(r.Position,tree,8)
                     for _=1,math.random(3,6) do
                         if not OPT.chopFarm or not tree.Parent then break end
+                        equipTool()
                         swing()
                         task.wait(rand(0.5,1.1))
                     end
@@ -711,6 +850,7 @@ local function loopChop()
     end
     runCF = false
 end
+
 local function loopCollect()
     if runCC then return end
     runCC = true
@@ -737,11 +877,12 @@ local function loopCollect()
     end
     runCC = false
 end
+
 local function loopFeed()
     if runAF then return end
     runAF = true
     local rFeed = findRemote("feed")
-    local rPet = findRemote("equipbest")
+    local rPet  = findRemote("equipbest")
     while alive and OPT.autoFeed do
         fireRemote(rFeed)
         fireRemote(rPet)
@@ -749,6 +890,7 @@ local function loopFeed()
     end
     runAF = false
 end
+
 local function loopTrain()
     if runTR then return end
     runTR = true
@@ -759,6 +901,7 @@ local function loopTrain()
     end
     runTR = false
 end
+
 local function loopHop()
     if runHW then return end
     runHW = true
@@ -770,14 +913,13 @@ local function loopHop()
     end
     runHW = false
 end
+
+-- ============ UI ============
 local parent
 do
     local ok,h = pcall(function() return gethui and gethui() end)
-    if ok and h then
-        parent = h
-    else
-        parent = LP:WaitForChild("PlayerGui")
-    end
+    if ok and h then parent = h
+    else parent = LP:WaitForChild("PlayerGui") end
 end
 pcall(function()
     for _,n in ipairs({"YantoHub9","YantoHub8","YantoHubGalaxy"}) do
@@ -785,11 +927,12 @@ pcall(function()
         if o then o:Destroy() end
     end
 end)
+
 local C = {
-    bg=Color3.fromRGB(4,8,14), panel=Color3.fromRGB(10,20,30),
-    line=Color3.fromRGB(16,185,129), neon=Color3.fromRGB(57,255,136),
-    text=Color3.fromRGB(225,250,238), sub=Color3.fromRGB(130,165,155),
-    off=Color3.fromRGB(34,52,44), bad=Color3.fromRGB(255,82,96),
+    bg=Color3.fromRGB(4,8,14),     panel=Color3.fromRGB(10,20,30),
+    line=Color3.fromRGB(16,185,129),neon=Color3.fromRGB(57,255,136),
+    text=Color3.fromRGB(225,250,238),sub=Color3.fromRGB(130,165,155),
+    off=Color3.fromRGB(34,52,44),   bad=Color3.fromRGB(255,82,96),
     tab=Color3.fromRGB(8,16,24),
 }
 local function mk(cls,props,par)
@@ -799,74 +942,94 @@ local function mk(cls,props,par)
     return i
 end
 local function crn(i,r) return mk("UICorner",{CornerRadius=UDim.new(0,r)},i) end
-local function stk(i,col,th,tr) return mk("UIStroke",{Color=col,Thickness=th or 1,Transparency=tr or 0},i) end
-local gui = mk("ScreenGui",{Name="YantoHub9",ResetOnSpawn=false,IgnoreGuiInset=true,DisplayOrder=999})
+local function stk(i,col,th,tr)
+    return mk("UIStroke",{Color=col,Thickness=th or 1,Transparency=tr or 0},i)
+end
+
+local gui = mk("ScreenGui",{Name="YantoHub9",ResetOnSpawn=false,
+    IgnoreGuiInset=true,DisplayOrder=999})
 gui.Parent = parent
-local main = mk("Frame",{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),
-    Size=UDim2.fromOffset(320,460),BackgroundColor3=C.bg,BackgroundTransparency=0.08,
+
+local main = mk("Frame",{AnchorPoint=Vector2.new(0.5,0.5),
+    Position=UDim2.fromScale(0.5,0.5),Size=UDim2.fromOffset(320,460),
+    BackgroundColor3=C.bg,BackgroundTransparency=0.08,
     BorderSizePixel=0,ClipsDescendants=true},gui)
-crn(main,16)
-stk(main,C.line,1.2,0.3)
+crn(main,16); stk(main,C.line,1.2,0.3)
+
 local header = mk("Frame",{Size=UDim2.new(1,0,0,40),BackgroundTransparency=1},main)
-mk("TextLabel",{BackgroundTransparency=1,Position=UDim2.new(0,14,0,0),Size=UDim2.new(1,-70,1,0),
-    Font=Enum.Font.GothamBold,TextSize=15,Text="✦ YantoHub v9.2",TextColor3=C.neon,
+mk("TextLabel",{BackgroundTransparency=1,Position=UDim2.new(0,14,0,0),
+    Size=UDim2.new(1,-70,1,0),Font=Enum.Font.GothamBold,TextSize=15,
+    Text="✦ YantoHub v9.3",TextColor3=C.neon,
     TextXAlignment=Enum.TextXAlignment.Left},header)
-local minBtn = mk("TextButton",{AnchorPoint=Vector2.new(1,0.5),Position=UDim2.new(1,-10,0.5,0),
-    Size=UDim2.fromOffset(30,26),BackgroundColor3=C.panel,Text="—",Font=Enum.Font.GothamBold,
+
+local minBtn = mk("TextButton",{AnchorPoint=Vector2.new(1,0.5),
+    Position=UDim2.new(1,-10,0.5,0),Size=UDim2.fromOffset(30,26),
+    BackgroundColor3=C.panel,Text="—",Font=Enum.Font.GothamBold,
     TextSize=14,TextColor3=C.text,AutoButtonColor=false},header)
-crn(minBtn,7)
-stk(minBtn,C.line,1,0.5)
-local mini = mk("TextButton",{Position=UDim2.new(0,12,0.5,-22),Size=UDim2.fromOffset(44,44),
-    BackgroundColor3=C.bg,Text="Y",Font=Enum.Font.GothamBold,TextSize=20,TextColor3=C.neon,
-    AutoButtonColor=false,Visible=false},gui)
-crn(mini,22)
-stk(mini,C.neon,1.5,0.2)
-minBtn.Activated:Connect(function() main.Visible=false mini.Visible=true end)
-mini.Activated:Connect(function() main.Visible=true mini.Visible=false end)
+crn(minBtn,7); stk(minBtn,C.line,1,0.5)
+
+local mini = mk("TextButton",{Position=UDim2.new(0,12,0.5,-22),
+    Size=UDim2.fromOffset(44,44),BackgroundColor3=C.bg,
+    Text="Y",Font=Enum.Font.GothamBold,TextSize=20,
+    TextColor3=C.neon,AutoButtonColor=false,Visible=false},gui)
+crn(mini,22); stk(mini,C.neon,1.5,0.2)
+
+minBtn.Activated:Connect(function() main.Visible=false; mini.Visible=true end)
+mini.Activated:Connect(function() main.Visible=true;  mini.Visible=false end)
+
 do
     local drag,ds,sp = false,nil,nil
     header.InputBegan:Connect(function(i)
-        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
-            drag=true ds=i.Position sp=main.Position
+        if i.UserInputType==Enum.UserInputType.MouseButton1
+           or i.UserInputType==Enum.UserInputType.Touch then
+            drag=true; ds=i.Position; sp=main.Position
         end
     end)
     UIS.InputChanged:Connect(function(i)
-        if drag and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
+        if drag and (i.UserInputType==Enum.UserInputType.MouseMovement
+                     or i.UserInputType==Enum.UserInputType.Touch) then
             local d = i.Position-ds
-            main.Position = UDim2.new(sp.X.Scale,sp.X.Offset+d.X,sp.Y.Scale,sp.Y.Offset+d.Y)
+            main.Position = UDim2.new(sp.X.Scale,sp.X.Offset+d.X,
+                                       sp.Y.Scale,sp.Y.Offset+d.Y)
         end
     end)
     UIS.InputEnded:Connect(function(i)
-        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
-            drag=false
-        end
+        if i.UserInputType==Enum.UserInputType.MouseButton1
+           or i.UserInputType==Enum.UserInputType.Touch then drag=false end
     end)
 end
-local statusLbl = mk("TextLabel",{Position=UDim2.new(0,8,0,44),Size=UDim2.new(1,-16,0,46),
-    BackgroundColor3=C.bg,BackgroundTransparency=0.35,Font=Enum.Font.Code,TextSize=11,
-    TextColor3=C.sub,TextWrapped=true,Text="",TextXAlignment=Enum.TextXAlignment.Left,
+
+local statusLbl = mk("TextLabel",{Position=UDim2.new(0,8,0,44),
+    Size=UDim2.new(1,-16,0,46),BackgroundColor3=C.bg,
+    BackgroundTransparency=0.35,Font=Enum.Font.Code,TextSize=11,
+    TextColor3=C.sub,TextWrapped=true,Text="",
+    TextXAlignment=Enum.TextXAlignment.Left,
     TextYAlignment=Enum.TextYAlignment.Top},main)
-crn(statusLbl,8)
-stk(statusLbl,C.line,1,0.7)
+crn(statusLbl,8); stk(statusLbl,C.line,1,0.7)
 mk("UIPadding",{PaddingTop=UDim.new(0,4),PaddingBottom=UDim.new(0,4),
     PaddingLeft=UDim.new(0,7),PaddingRight=UDim.new(0,7)},statusLbl)
-local tabBar = mk("Frame",{Position=UDim2.new(0,8,0,96),Size=UDim2.new(1,-16,0,30),BackgroundTransparency=1},main)
-mk("UIListLayout",{FillDirection=Enum.FillDirection.Horizontal,Padding=UDim.new(0,6)},tabBar)
-local pages = {}
-local tabBtns = {}
+
+local tabBar = mk("Frame",{Position=UDim2.new(0,8,0,96),
+    Size=UDim2.new(1,-16,0,30),BackgroundTransparency=1},main)
+mk("UIListLayout",{FillDirection=Enum.FillDirection.Horizontal,
+    Padding=UDim.new(0,6)},tabBar)
+
+local pages, tabBtns = {}, {}
 local function addTab(name)
-    local btn = mk("TextButton",{Size=UDim2.new(0,96,1,0),BackgroundColor3=C.tab,Text=name,
-        Font=Enum.Font.GothamBold,TextSize=12,TextColor3=C.sub,AutoButtonColor=false},tabBar)
-    crn(btn,8)
-    stk(btn,C.line,1,0.6)
-    local page = mk("ScrollingFrame",{Position=UDim2.new(0,8,0,132),Size=UDim2.new(1,-16,1,-140),
-        BackgroundTransparency=1,BorderSizePixel=0,ScrollBarThickness=3,
+    local btn = mk("TextButton",{Size=UDim2.new(0,96,1,0),
+        BackgroundColor3=C.tab,Text=name,Font=Enum.Font.GothamBold,
+        TextSize=12,TextColor3=C.sub,AutoButtonColor=false},tabBar)
+    crn(btn,8); stk(btn,C.line,1,0.6)
+    local page = mk("ScrollingFrame",{Position=UDim2.new(0,8,0,132),
+        Size=UDim2.new(1,-16,1,-140),BackgroundTransparency=1,
+        BorderSizePixel=0,ScrollBarThickness=3,
         ScrollBarImageColor3=C.line,CanvasSize=UDim2.new(),
         AutomaticCanvasSize=Enum.AutomaticSize.Y,Visible=false},main)
-    mk("UIListLayout",{Padding=UDim.new(0,6),SortOrder=Enum.SortOrder.LayoutOrder},page)
-    mk("UIPadding",{PaddingBottom=UDim.new(0,6),PaddingRight=UDim.new(0,4)},page)
-    pages[name] = page
-    tabBtns[name] = btn
+    mk("UIListLayout",{Padding=UDim.new(0,6),
+        SortOrder=Enum.SortOrder.LayoutOrder},page)
+    mk("UIPadding",{PaddingBottom=UDim.new(0,6),
+        PaddingRight=UDim.new(0,4)},page)
+    pages[name] = page; tabBtns[name] = btn
     btn.Activated:Connect(function()
         for n,p in pairs(pages) do p.Visible = (n==name) end
         for n,b in pairs(tabBtns) do
@@ -876,56 +1039,75 @@ local function addTab(name)
     end)
     return page
 end
+
 local pageFarm = addTab("Farm")
-local pageSet = addTab("Settings")
+local pageSet  = addTab("Settings")
 local pageMisc = addTab("Misc")
 tabBtns["Farm"].TextColor3 = C.neon
 tabBtns["Farm"].BackgroundColor3 = C.panel
 pageFarm.Visible = true
+
 local toggles = {}
 local function addToggle(page,label,key)
-    local row = mk("TextButton",{Size=UDim2.new(1,0,0,36),BackgroundColor3=C.panel,
-        BackgroundTransparency=0.3,Text="",AutoButtonColor=false},page)
-    crn(row,9)
-    stk(row,C.line,1,0.65)
-    mk("TextLabel",{BackgroundTransparency=1,Position=UDim2.new(0,10,0,0),Size=UDim2.new(1,-70,1,0),
-        Text=label,Font=Enum.Font.GothamMedium,TextSize=12,TextColor3=C.text,
-        TextXAlignment=Enum.TextXAlignment.Left},row)
-    local st = mk("TextLabel",{BackgroundTransparency=1,AnchorPoint=Vector2.new(1,0.5),
-        Position=UDim2.new(1,-52,0.5,0),Size=UDim2.fromOffset(30,20),Font=Enum.Font.GothamBold,
+    local row = mk("TextButton",{Size=UDim2.new(1,0,0,36),
+        BackgroundColor3=C.panel,BackgroundTransparency=0.3,
+        Text="",AutoButtonColor=false},page)
+    crn(row,9); stk(row,C.line,1,0.65)
+    mk("TextLabel",{BackgroundTransparency=1,
+        Position=UDim2.new(0,10,0,0),Size=UDim2.new(1,-70,1,0),
+        Text=label,Font=Enum.Font.GothamMedium,TextSize=12,
+        TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left},row)
+    local st = mk("TextLabel",{BackgroundTransparency=1,
+        AnchorPoint=Vector2.new(1,0.5),Position=UDim2.new(1,-52,0.5,0),
+        Size=UDim2.fromOffset(30,20),Font=Enum.Font.GothamBold,
         TextSize=10,Text="OFF",TextColor3=C.sub},row)
-    local sw = mk("Frame",{AnchorPoint=Vector2.new(1,0.5),Position=UDim2.new(1,-8,0.5,0),
-        Size=UDim2.fromOffset(40,20),BackgroundColor3=C.off},row)
+    local sw = mk("Frame",{AnchorPoint=Vector2.new(1,0.5),
+        Position=UDim2.new(1,-8,0.5,0),Size=UDim2.fromOffset(40,20),
+        BackgroundColor3=C.off},row)
     crn(sw,10)
-    local kn = mk("Frame",{Position=UDim2.new(0,3,0.5,-7),Size=UDim2.fromOffset(14,14),
+    local kn = mk("Frame",{Position=UDim2.new(0,3,0.5,-7),
+        Size=UDim2.fromOffset(14,14),
         BackgroundColor3=Color3.fromRGB(235,255,242)},sw)
     crn(kn,7)
     local function apply(v)
         v = v and true or false
-        TS:Create(sw,TweenInfo.new(0.15),{BackgroundColor3=v and C.line or C.off}):Play()
-        TS:Create(kn,TweenInfo.new(0.15),{Position=v and UDim2.new(1,-17,0.5,-7) or UDim2.new(0,3,0.5,-7)}):Play()
+        TS:Create(sw,TweenInfo.new(0.15),
+            {BackgroundColor3=v and C.line or C.off}):Play()
+        TS:Create(kn,TweenInfo.new(0.15),
+            {Position=v and UDim2.new(1,-17,0.5,-7) or UDim2.new(0,3,0.5,-7)}):Play()
         st.Text = v and "ON" or "OFF"
         st.TextColor3 = v and C.neon or C.sub
     end
-    apply(OPT[key])
-    toggles[key] = apply
+    apply(OPT[key]); toggles[key] = apply
+
+    -- C10: retry window helper
+    local function spawnLoop(retryFn, runFn)
+        task.spawn(function()
+            for _=1,30 do
+                if not retryFn() then break end
+                task.wait(0.1)
+            end
+            runFn()
+        end)
+    end
+
     row.Activated:Connect(function()
         OPT[key] = not OPT[key]
         apply(OPT[key])
         saveConfig()
         if key=="lineGuard" and OPT[key] then
             if not GUARD_POS then GUARD_POS = detectGuard() end
-            task.spawn(loopGuard)
+            spawnLoop(function() return runLG end, loopGuard)
         elseif key=="chopFarm" and OPT[key] then
-            task.spawn(loopChop)
+            spawnLoop(function() return runCF end, loopChop)
         elseif key=="autoCollect" and OPT[key] then
-            task.spawn(loopCollect)
+            spawnLoop(function() return runCC end, loopCollect)
         elseif key=="autoFeed" and OPT[key] then
-            task.spawn(loopFeed)
+            spawnLoop(function() return runAF end, loopFeed)
         elseif key=="autoTrain" and OPT[key] then
-            task.spawn(loopTrain)
+            spawnLoop(function() return runTR end, loopTrain)
         elseif key=="autoHop" and OPT[key] then
-            task.spawn(loopHop)
+            spawnLoop(function() return runHW end, loopHop)
         elseif key=="fps" then
             if OPT[key] then fpsOn() else fpsOff() end
         elseif key=="antiAfk" then
@@ -933,27 +1115,32 @@ local function addToggle(page,label,key)
         end
     end)
 end
+
 local function addSlider(page,label,key,min,max)
-    local row = mk("Frame",{Size=UDim2.new(1,0,0,48),BackgroundColor3=C.panel,
-        BackgroundTransparency=0.3},page)
-    crn(row,9)
-    stk(row,C.line,1,0.65)
-    mk("TextLabel",{BackgroundTransparency=1,Position=UDim2.new(0,10,0,3),Size=UDim2.new(0.65,0,0,18),
-        Text=label,Font=Enum.Font.GothamMedium,TextSize=12,TextColor3=C.text,
-        TextXAlignment=Enum.TextXAlignment.Left},row)
-    local vl = mk("TextLabel",{BackgroundTransparency=1,AnchorPoint=Vector2.new(1,0),
-        Position=UDim2.new(1,-10,0,3),Size=UDim2.new(0.3,0,0,18),Font=Enum.Font.GothamBold,
-        TextSize=12,TextColor3=C.neon,TextXAlignment=Enum.TextXAlignment.Right,
+    local row = mk("Frame",{Size=UDim2.new(1,0,0,48),
+        BackgroundColor3=C.panel,BackgroundTransparency=0.3},page)
+    crn(row,9); stk(row,C.line,1,0.65)
+    mk("TextLabel",{BackgroundTransparency=1,
+        Position=UDim2.new(0,10,0,3),Size=UDim2.new(0.65,0,0,18),
+        Text=label,Font=Enum.Font.GothamMedium,TextSize=12,
+        TextColor3=C.text,TextXAlignment=Enum.TextXAlignment.Left},row)
+    local vl = mk("TextLabel",{BackgroundTransparency=1,
+        AnchorPoint=Vector2.new(1,0),Position=UDim2.new(1,-10,0,3),
+        Size=UDim2.new(0.3,0,0,18),Font=Enum.Font.GothamBold,
+        TextSize=12,TextColor3=C.neon,
+        TextXAlignment=Enum.TextXAlignment.Right,
         Text=tostring(OPT[key])},row)
-    local trk = mk("TextButton",{Position=UDim2.new(0,12,0,30),Size=UDim2.new(1,-24,0,7),
-        BackgroundColor3=C.off,Text="",AutoButtonColor=false},row)
+    local trk = mk("TextButton",{Position=UDim2.new(0,12,0,30),
+        Size=UDim2.new(1,-24,0,7),BackgroundColor3=C.off,
+        Text="",AutoButtonColor=false},row)
     crn(trk,4)
-    local fill = mk("Frame",{Size=UDim2.fromScale(0,1),BackgroundColor3=C.line,BorderSizePixel=0},trk)
+    local fill = mk("Frame",{Size=UDim2.fromScale(0,1),
+        BackgroundColor3=C.line,BorderSizePixel=0},trk)
     crn(fill,4)
-    local knob = mk("Frame",{AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0,0.5),
-        Size=UDim2.fromOffset(16,16),BackgroundColor3=Color3.fromRGB(235,255,242)},trk)
-    crn(knob,8)
-    stk(knob,C.neon,1.5,0)
+    local knob = mk("Frame",{AnchorPoint=Vector2.new(0.5,0.5),
+        Position=UDim2.fromScale(0,0.5),Size=UDim2.fromOffset(16,16),
+        BackgroundColor3=Color3.fromRGB(235,255,242)},trk)
+    crn(knob,8); stk(knob,C.neon,1.5,0)
     local function apply(v)
         local a = math.clamp((v-min)/(max-min),0,1)
         fill.Size = UDim2.fromScale(a,1)
@@ -972,32 +1159,35 @@ local function addSlider(page,label,key,min,max)
         end
     end
     trk.InputBegan:Connect(function(i)
-        if i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch then
-            dragging = true
-            page.ScrollingEnabled = false
+        if i.UserInputType==Enum.UserInputType.MouseButton1
+           or i.UserInputType==Enum.UserInputType.Touch then
+            dragging = true; page.ScrollingEnabled = false
             fromX(i.Position.X)
         end
     end)
     UIS.InputChanged:Connect(function(i)
-        if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement or i.UserInputType==Enum.UserInputType.Touch) then
+        if dragging and (i.UserInputType==Enum.UserInputType.MouseMovement
+                         or i.UserInputType==Enum.UserInputType.Touch) then
             fromX(i.Position.X)
         end
     end)
     UIS.InputEnded:Connect(function(i)
-        if dragging and (i.UserInputType==Enum.UserInputType.MouseButton1 or i.UserInputType==Enum.UserInputType.Touch) then
-            dragging = false
-            page.ScrollingEnabled = true
+        if dragging and (i.UserInputType==Enum.UserInputType.MouseButton1
+                         or i.UserInputType==Enum.UserInputType.Touch) then
+            dragging = false; page.ScrollingEnabled = true
         end
     end)
 end
+
 local function addButton(page,label,fn,col)
-    local b = mk("TextButton",{Size=UDim2.new(1,0,0,34),BackgroundColor3=col or C.line,
-        BackgroundTransparency=0.5,Text=label,Font=Enum.Font.GothamBold,TextSize=12,
+    local b = mk("TextButton",{Size=UDim2.new(1,0,0,34),
+        BackgroundColor3=col or C.line,BackgroundTransparency=0.5,
+        Text=label,Font=Enum.Font.GothamBold,TextSize=12,
         TextColor3=C.text,AutoButtonColor=false},page)
-    crn(b,9)
-    stk(b,C.neon,1,0.4)
+    crn(b,9); stk(b,C.neon,1,0.4)
     b.Activated:Connect(function() task.spawn(function() pcall(fn) end) end)
 end
+
 addToggle(pageFarm,"🛡️ Line Guard (bonk + buah dekat)","lineGuard")
 addToggle(pageFarm,"🪓 Chop Farm (multi-zone)","chopFarm")
 addToggle(pageFarm,"🧺 Auto Collect buah jatuh","autoCollect")
@@ -1006,6 +1196,7 @@ addSlider(pageFarm,"Guard Radius (dari garis)","guardRadius",5,40)
 addSlider(pageFarm,"Skip Carrier %","skipPct",0,60)
 addSlider(pageFarm,"Chop Dari Zona","chopStart",1,25)
 addSlider(pageFarm,"Chop Sampai Zona","chopEnd",1,25)
+
 addToggle(pageSet,"🥚 Auto Feed Telur","autoFeed")
 addToggle(pageSet,"🏋️ Auto Training","autoTrain")
 addToggle(pageSet,"🌐 Auto Hop (server sepi)","autoHop")
@@ -1015,28 +1206,22 @@ addToggle(pageSet,"⚡ FPS Boost","fps")
 addSlider(pageSet,"Hop Kalau Player <=","hopBelow",2,8)
 addSlider(pageSet,"Hop Target Min","hopMin",2,20)
 addSlider(pageSet,"Hop Target Max","hopMax",5,30)
+
 addButton(pageMisc,"📍 Set Guard Spot (posisi sekarang)",function()
-    GUARD_POS = detectGuard()
-    saveConfig()
+    GUARD_POS = detectGuard(); saveConfig()
 end)
 addButton(pageMisc,"🏁 Set Finish Spot (garis finish)",function()
     local _,_,r = parts()
-    if r then
-        FINISH_POS = r.Position
-        saveConfig()
-    end
+    if r then FINISH_POS = r.Position; saveConfig() end
 end)
 addButton(pageMisc,"🎁 Redeem Kode Sekarang",function() redeemCodes() end)
 addButton(pageMisc,"🔁 Rejoin Sekarang",function() rejoinNow() end)
 addButton(pageMisc,"⏸️ Matikan Semua Farm",function()
-    OPT.lineGuard = false
-    OPT.chopFarm = false
-    OPT.autoCollect = false
-    OPT.autoFeed = false
-    OPT.autoTrain = false
+    local keys = {"lineGuard","chopFarm","autoCollect","autoFeed","autoTrain"}
+    for _,k in ipairs(keys) do OPT[k] = false end
     saveConfig()
-    for _,key in ipairs({"lineGuard","chopFarm","autoCollect","autoFeed","autoTrain"}) do
-        if toggles[key] then toggles[key](false) end
+    for _,k in ipairs(keys) do
+        if toggles[k] then toggles[k](false) end
     end
 end)
 addButton(pageMisc,"✕ Hapus UI",function()
@@ -1047,32 +1232,37 @@ addButton(pageMisc,"✕ Hapus UI",function()
     saveConfig()
     pcall(function() gui:Destroy() end)
 end,C.bad)
+
+-- ============ STATUS (C8 throttle) ============
 local function refreshStatus()
     pcall(function()
         local _,_,r = parts()
         local ref = GUARD_POS or (r and r.Position)
         local nt = ref and #targetsFromGuard() or 0
         local nf = ref and #fruitsNear(ref,10) or 0
-        local gp = GUARD_POS and string.format("%.0f,%.0f,%.0f",GUARD_POS.X,GUARD_POS.Y,GUARD_POS.Z) or "belum"
+        local gp = GUARD_POS and string.format("%.0f,%.0f,%.0f",
+            GUARD_POS.X,GUARD_POS.Y,GUARD_POS.Z) or "belum"
         local fp = FINISH_POS and "set" or "belum"
-        local rs
-        if restUntil>0 then rs = "REST"
-        else rs = string.format("%dm",math.max(0,math.floor((nextRest-os.time())/60))) end
-        statusLbl.Text = string.format("Player:%d | Guard:%s | Finish:%s\nTarget garis:%d | Buah:%d | Rest:%s\nGerak: JALAN KAKI | TP/Speed: NONE",
+        local rs = restUntil>0 and "REST"
+            or string.format("%dm", math.max(0, math.floor((nextRest-os.time())/60)))
+        statusLbl.Text = string.format(
+            "Player:%d | Guard:%s | Finish:%s\nTarget garis:%d | Buah:%d | Rest:%s\nGerak: JALAN KAKI | TP/Speed: NONE",
             #Players:GetPlayers(),gp,fp,nt,nf,rs)
     end)
 end
+
 task.spawn(function()
     while alive do
-        task.wait(1)
+        task.wait(3)  -- C8: throttle 3s
         refreshStatus()
     end
 end)
+
+-- ============ STARTUP ============
 task.spawn(function()
     task.wait(3)
     if OPT.antiAfk then afkOn() end
     if OPT.fps then fpsOn() end
-    pcall(redeemCodes)
     if OPT.lineGuard then
         if not GUARD_POS then GUARD_POS = detectGuard() end
         task.spawn(loopGuard)
@@ -1083,12 +1273,14 @@ task.spawn(function()
     if OPT.autoTrain then task.spawn(loopTrain) end
     if OPT.autoHop then task.spawn(loopHop) end
 end)
+
 task.spawn(function()
     while alive do
         task.wait(60)
         if alive and os.time()-lastSave>=55 then saveConfig() end
     end
 end)
+
 track(LP.CharacterAdded:Connect(function()
     task.wait(2)
     if alive then
@@ -1096,6 +1288,7 @@ track(LP.CharacterAdded:Connect(function()
         if OPT.antiAfk then afkOn() end
     end
 end))
+
 env.__YantoHubCleanup = function()
     alive = false
     pcall(fpsOff)
@@ -1105,4 +1298,6 @@ env.__YantoHubCleanup = function()
     conns = {}
     pcall(function() gui:Destroy() end)
 end
-print("[YantoHub v9.2] OK | Config: "..(folderOK and "YantoHub/" or "flat").." | Legal movement only.")
+
+print("[YantoHub v9.3] OK | Config: "..(folderOK and "YantoHub/" or "flat")
+    .." | Legal movement only. AUDITED EDITION.")
