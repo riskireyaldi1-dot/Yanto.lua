@@ -1,12 +1,14 @@
---[[ YANTO HUB v9.8 STRICT PROMPT & CARRY DETECTION EDITION
-     FIX:
-       - isCarrying TIDAK scan Backpack (biar hotbar apple XP tidak false positive)
-       - Prompt BLACKLIST (pet/egg/feed/shop/index/gift/mount/wheel/trade/hatch/equip/buy/spin/store)
-       - detectFinishStrict abaikan area Egg/Pet/Feed
-       - collectDropped hanya fire prompt di model buah
-       - carryToFinish max 6 percobaan (tidak jitter ke Sell Pets)
-       - Guard: PENTUNGAN ONLY + CARRIER ONLY + ADAPT SPEED + ANTI-FLY
-       - Chop: KAPAK ONLY
+--[[ YANTO HUB v10.0 AUTO FARM EDITION
+     HAPUS GUARD. AUTO FARM:
+       1. Scan semua pohon di zona range (farmStart..farmEnd)
+       2. Score by mutation keyword + Size/Scale attribute + bounding box volume - jarak
+       3. Pilih pohon terbaik → KAPAK + ProximityPrompt + swing 3-6x
+       4. Ambil buah jatoh di radius collectRadius (walk normal)
+       5. Bawa ke finish dengan DODGE (hindari player, TANPA lompat)
+       6. Deposit (filter: deposit/finish, blacklist: pet/egg/shop/sell pet)
+       7. Kembali ke TRAIN_POS
+       8. Delay rand(delayMin, delayMax) detik → ulang
+     Fitur lain: Chop-only, Collect, Feed, Train, Hop, Rejoin, AFK, FPS
 ]]
 local Players    = game:GetService("Players")
 local UIS        = game:GetService("UserInputService")
@@ -51,27 +53,28 @@ local ZONES = {}
 for i=1,25 do ZONES[#ZONES+1] = "Zone"..i end
 
 local OPT = {
-    lineGuard=false, chopFarm=false, autoCollect=false,
+    autoFarm=false, chopFarm=false, autoCollect=false,
     autoFeed=false, autoTrain=false, antiAfk=true, autoHop=false,
     autoRejoin=true, fps=false,
-    guardRadius=30, skipPct=0, chaseMaxDist=180, hitRange=7,
-    bonkCooldown=100, guardSpeed=32,
-    adaptSpeed=true, maxAdaptSpeed=90, leadPredict=true,
-    verticalReachCheck=true, maxVerticalDiff=12,
-    hopBelow=3, hopMin=6, hopMax=15,
+    -- Auto Farm
+    farmStart=1, farmEnd=25,
+    cycleDelayMin=2, cycleDelayMax=6,
+    carryDodge=true, dodgeRadius=15,
+    collectRadius=18,
+    -- Chop-only
     chopStart=1, chopEnd=3,
-    batToolName="", axeToolName="",
+    -- Hop
+    hopBelow=3, hopMin=6, hopMax=15,
+    -- Tool custom name
+    axeToolName="",
 }
-local GUARD_POS, FINISH_POS, HOME_POS = nil, nil, nil
+local FINISH_POS, HOME_POS, TRAIN_POS = nil, nil, nil
 local RETURN_POS = Vector3.new(70,3,2)
-local runLG,runCF,runCC,runAF,runTR,runHW = false,false,false,false,false,false
+local runFD,runCF,runCC,runAF,runTR,runHW = false,false,false,false,false,false
 local isHopping = false
-local nextRest = 0
-local restUntil = 0
 local savedFx = {}
 local lastSave = 0
-local origWalkSpeed = nil
-local guardStateLabel = "IDLE"
+local farmState = "IDLE"
 
 local function saveConfig()
     if not hasFile then return end
@@ -79,8 +82,8 @@ local function saveConfig()
     pcall(function()
         local d = {}
         for k,v in pairs(OPT) do d[k]=v end
-        if GUARD_POS  then d.gp={X=GUARD_POS.X, Y=GUARD_POS.Y, Z=GUARD_POS.Z} end
         if FINISH_POS then d.fp={X=FINISH_POS.X,Y=FINISH_POS.Y,Z=FINISH_POS.Z} end
+        if TRAIN_POS  then d.tp={X=TRAIN_POS.X, Y=TRAIN_POS.Y, Z=TRAIN_POS.Z} end
         local raw = Http:JSONEncode(d)
         if folderOK then writefile(CONFIG_PATH,raw) else writefile(FLAT_PATH,raw) end
     end)
@@ -99,8 +102,8 @@ local function loadConfig()
         for k in pairs(OPT) do
             if d[k]~=nil then OPT[k]=d[k] end
         end
-        if type(d.gp)=="table" and d.gp.X then GUARD_POS  = Vector3.new(d.gp.X,d.gp.Y,d.gp.Z) end
         if type(d.fp)=="table" and d.fp.X then FINISH_POS = Vector3.new(d.fp.X,d.fp.Y,d.fp.Z) end
+        if type(d.tp)=="table" and d.tp.X then TRAIN_POS  = Vector3.new(d.tp.X,d.tp.Y,d.tp.Z) end
         if p==FLAT_PATH and folderOK then
             pcall(function()
                 writefile(CONFIG_PATH,readfile(FLAT_PATH))
@@ -135,7 +138,16 @@ local function parts()
     return c,h,r
 end
 
--- ============ DETECT FINISH STRICT (ANTI SELL PETS) ============
+local function textHasAny(str, words)
+    if not str then return false end
+    local s = str:lower()
+    for _,w in ipairs(words) do
+        if s:find(w,1,true) then return true end
+    end
+    return false
+end
+
+-- ================= FINISH DETECTION =================
 local PROMPT_BLACKLIST = {
     "pet","egg","feed","shop","index","gift","mount","wheel","trade",
     "hatch","equip","upgrade","buy","spin","store","view","inventory",
@@ -146,17 +158,7 @@ local PROMPT_DEPOSIT_WORDS = {
     "place","submit","turn in","cash","harvest","collect"
 }
 
-local function textHasAny(str, words)
-    if not str then return false end
-    local s = str:lower()
-    for _,w in ipairs(words) do
-        if s:find(w,1,true) then return true end
-    end
-    return false
-end
-
 local function detectFinishStrict()
-    -- Prioritas 1: nama eksplisit finish/deposit (BUKAN egg/pet/sell pets)
     local lobby = WS:FindFirstChild("Lobby")
     local containers = {WS, lobby}
     for _,cont in ipairs(containers) do
@@ -172,7 +174,6 @@ local function detectFinishStrict()
             end
         end
     end
-    -- Prioritas 2: lobby child bernama home/base/plot/spawn (tanpa egg/pet/feed)
     if lobby then
         for _,ch in ipairs(lobby:GetChildren()) do
             local ln = ch.Name:lower()
@@ -195,60 +196,10 @@ local function detectFinishStrict()
     return RETURN_POS
 end
 
-local function detectGuard()
-    local _,_,r = parts()
-    if r then return r.Position end
-    return HOME_POS or RETURN_POS
-end
-
 HOME_POS = detectFinishStrict()
 
 -- ================= MOVEMENT =================
 local WALK_ID = 0
-
-local function applyGuardSpeed()
-    local _,h = parts()
-    if not h then return end
-    if origWalkSpeed == nil then origWalkSpeed = h.WalkSpeed end
-    local spd = math.clamp(tonumber(OPT.guardSpeed) or 32, 16, 48)
-    if h.WalkSpeed ~= spd then h.WalkSpeed = spd end
-end
-
-local function restoreWalkSpeed()
-    local _,h = parts()
-    if h and origWalkSpeed then h.WalkSpeed = origWalkSpeed end
-    origWalkSpeed = nil
-end
-
--- ============ ADAPTIVE SPEED ============
-local function measureTargetSpeed(tRoot, tHum, state)
-    local now = os.clock()
-    local pos = tRoot.Position
-    if not state.lastPos then
-        state.lastPos = pos
-        state.lastT = now
-        return (tHum and tHum.WalkSpeed) or 16
-    end
-    local dt = now - state.lastT
-    if dt >= 0.15 then
-        local delta = (pos - state.lastPos).Magnitude
-        local measured = delta / dt
-        state.smoothed = (state.smoothed or measured) * 0.6 + measured * 0.4
-        state.lastPos = pos
-        state.lastT = now
-    end
-    local declared = (tHum and tHum.WalkSpeed) or 16
-    return math.max(state.smoothed or 0, declared, 16)
-end
-
-local function applyAdaptiveSpeed(h, targetSpeed)
-    if not h then return end
-    if origWalkSpeed == nil then origWalkSpeed = h.WalkSpeed end
-    local capped = math.clamp(targetSpeed, 16, OPT.maxAdaptSpeed or 90)
-    if math.abs(h.WalkSpeed - capped) > 1 then
-        h.WalkSpeed = capped
-    end
-end
 
 local function walkTo(pos, timeout)
     timeout = timeout or 15
@@ -285,6 +236,73 @@ local function walkTo(pos, timeout)
     return reached
 end
 
+-- ================= CARRY WITH DODGE =================
+local function carryWithDodge(targetPos)
+    if not targetPos then return false end
+    local _, h, r = parts()
+    if not h or not r then return false end
+    WALK_ID = WALK_ID + 1
+    local myId = WALK_ID
+    local el = 0
+    local lastPos = r.Position
+    local stuck = 0
+    local reached = false
+    h:MoveTo(targetPos)
+    while alive and WALK_ID == myId and el < 30 do
+        task.wait(0.1)
+        el = el + 0.1
+        local _, h2, r2 = parts()
+        if not h2 or not r2 then break end
+        if (r2.Position - targetPos).Magnitude <= 6 then
+            reached = true; break
+        end
+        if OPT.carryDodge then
+            local threat, threatDist = nil, OPT.dodgeRadius or 15
+            for _, pl in ipairs(Players:GetPlayers()) do
+                if pl ~= LP and pl.Character then
+                    local pr = pl.Character:FindFirstChild("HumanoidRootPart")
+                    if pr then
+                        local d = (pr.Position - r2.Position).Magnitude
+                        if d < threatDist then
+                            threat = pr; threatDist = d
+                        end
+                    end
+                end
+            end
+            if threat then
+                local away = r2.Position - threat.Position
+                away = Vector3.new(away.X, 0, away.Z)
+                local toTarget = targetPos - r2.Position
+                toTarget = Vector3.new(toTarget.X, 0, toTarget.Z)
+                if away.Magnitude > 0.1 and toTarget.Magnitude > 0.1 then
+                    local blend = r2.Position + away.Unit * 5 + toTarget.Unit * 4
+                    h2:MoveTo(blend)
+                else
+                    h2:MoveTo(targetPos)
+                end
+            else
+                h2:MoveTo(targetPos)
+            end
+        else
+            h2:MoveTo(targetPos)
+        end
+        -- Stuck detection: sidestep, TANPA lompat (biar buah gak jatoh)
+        if (r2.Position - lastPos).Magnitude < 0.5 then
+            stuck = stuck + 1
+            if stuck >= 8 then
+                local side = Vector3.new(rand(-6,6), 0, rand(-6,6))
+                h2:MoveTo(r2.Position + side)
+                task.wait(0.35)
+                stuck = 0
+            end
+        else
+            stuck = 0
+        end
+        lastPos = r2.Position
+    end
+    return reached
+end
+
 -- ================= FRUITS =================
 local FRUIT_WORDS = {"apple","mango","pineapple","coconut","banana","orange",
     "grape","strawberry","chili","meat","candy","snow","chocolate","fruit",
@@ -293,10 +311,15 @@ local FRUIT_WORDS = {"apple","mango","pineapple","coconut","banana","orange",
     "kiwi","plum","berry","melon","papaya","durian","rambutan",
     "pisang","apel","mangga","jeruk","anggur","semangka","nanas","stroberi",
     "blackberry","blueberry","raspberry","acorn","brass"}
-
-local BAT_WORDS = {"bat","club","stick","rod","cudgel","paddle","pentungan",
-    "tongkat","mace","scepter","hammer","mallet","baseball","slugger","palu"}
 local AXE_WORDS = {"axe","hatchet","chopper","kapak","pickaxe","tomahawk"}
+
+local function matchesAny(str, words)
+    local s = str:lower()
+    for _,w in ipairs(words) do
+        if s:find(w,1,true) then return true end
+    end
+    return false
+end
 
 local PRIORITY = {"divine","astral","void","frozen","golden","rainbow","meteor",
     "crystal","dragon","phoenix","shadow","lava","apple","mango","pineapple",
@@ -366,7 +389,7 @@ local function newFruits(snap,ref,radius)
     return out
 end
 
--- ================= CARRY DETECTION (STRICT: NO BACKPACK SCAN) =================
+-- ================= CARRY DETECTION (self only) =================
 local LIMB_WORDS = {"head","torso","humanoidrootpart","leftarm","rightarm",
     "leftleg","rightleg","upperarm","lowerarm","upperleg","lowerleg","hand","foot"}
 local MOUNT_WORDS = {"horse","mount","pet","dog","cat","bike","car","truck","camel","dragon"}
@@ -381,21 +404,17 @@ end
 local CARRY_CACHE = setmetatable({}, {__mode="k"})
 local CARRY_TTL = 0.25
 
--- PENTING: HANYA scan Character (bukan Backpack).
--- Buah yang dibawa = Model/Part besar di atas kepala/punggung, atau Tool buah ter-equip (bukan item XP/bait).
 local function isCarrying(ch)
     if not ch or not ch.Parent then return false end
     local e = CARRY_CACHE[ch]
     if e and os.clock()-e.t < CARRY_TTL then return e.v end
-
     local ok,res = pcall(function()
         local root = ch:FindFirstChild("HumanoidRootPart") or ch:FindFirstChild("Head")
         for _,d in ipairs(ch:GetDescendants()) do
             if d:IsA("Tool") then
-                -- hanya Tool yang menempel di Character (ter-equip)
                 if d.Parent == ch then
                     local tn = d.Name:lower()
-                    if not matchesAny(tn, BAT_WORDS) and not matchesAny(tn, AXE_WORDS)
+                    if not matchesAny(tn, AXE_WORDS)
                        and not tn:find("xp",1,true) and not tn:find("bait",1,true)
                        and not tn:find("seed",1,true) and not tn:find("feed",1,true) then
                         if matchesAny(tn, FRUIT_WORDS) then return true end
@@ -405,12 +424,8 @@ local function isCarrying(ch)
                 if d ~= ch and not isLimb(d) and not d:IsA("Accessory")
                    and not d:IsA("Accoutrement") then
                     local dn = d.Name:lower()
-                    if not matchesAny(dn, MOUNT_WORDS)
-                       and not matchesAny(dn, BAT_WORDS)
-                       and not matchesAny(dn, AXE_WORDS) then
-                        -- 1) nama mengandung kata buah
+                    if not matchesAny(dn, MOUNT_WORDS) and not matchesAny(dn, AXE_WORDS) then
                         if matchesAny(dn, FRUIT_WORDS) then return true end
-                        -- 2) Model/Part besar di atas kepala/punggung
                         if root and d:IsA("BasePart") and d.Parent == ch then
                             local rel = d.Position - root.Position
                             local sz = d.Size
@@ -427,44 +442,18 @@ local function isCarrying(ch)
         end
         return false
     end)
-
     local v = (ok and res) or false
     CARRY_CACHE[ch] = {v=v, t=os.clock()}
     return v
 end
 
--- GUARD: HANYA CARRIER
-local function targetsFromGuard()
-    local ref = GUARD_POS
-    if not ref then
-        local _,_,r = parts()
-        ref = r and r.Position
-    end
-    if not ref then return {} end
-    local list = {}
-    for _,pl in ipairs(Players:GetPlayers()) do
-        if pl ~= LP and pl.Character then
-            local c = pl.Character
-            local root = c:FindFirstChild("HumanoidRootPart")
-            local hum = c:FindFirstChildOfClass("Humanoid")
-            if root and hum and hum.Health > 0 then
-                if isCarrying(c) then
-                    local d = (root.Position - ref).Magnitude
-                    if d <= OPT.guardRadius then
-                        list[#list+1] = {
-                            player=pl, char=c, root=root,
-                            pos=root.Position, dist=d,
-                        }
-                    end
-                end
-            end
-        end
-    end
-    table.sort(list, function(a,b) return a.dist < b.dist end)
-    return list
+local function selfCarrying()
+    local c = LP.Character
+    if not c then return false end
+    return isCarrying(c)
 end
 
--- ================= PROMPTS (FILTERED!) =================
+-- ================= PROMPTS (FILTERED) =================
 local fastPrompt = (type(fireproximityprompt)=="function")
 local function firePrompt(p)
     pcall(function()
@@ -501,36 +490,26 @@ local function promptIsDeposit(p)
     return false
 end
 
--- mode: "deposit" (hanya deposit), "fruit" (ambil buah), "tree" (chop)
 local function promptsNearFiltered(center, rootObj, radius, mode)
     if not rootObj or not center then return false end
     local fired = false
     pcall(function()
         for _,d in ipairs(rootObj:GetDescendants()) do
-            if d:IsA("ProximityPrompt") and d.Enabled then
-                if promptIsBlocked(d) then
-                    -- skip
-                else
-                    local allow = false
-                    if mode == "deposit" then
-                        allow = promptIsDeposit(d)
-                    elseif mode == "fruit" then
-                        allow = true -- hanya dipanggil pada model buah
-                    elseif mode == "tree" then
-                        allow = true -- hanya dipanggil pada model pohon
+            if d:IsA("ProximityPrompt") and d.Enabled and not promptIsBlocked(d) then
+                local allow = false
+                if mode == "deposit" then allow = promptIsDeposit(d)
+                elseif mode == "fruit" then allow = true
+                elseif mode == "tree" then allow = true end
+                if allow then
+                    local pp = nil
+                    local par = d.Parent
+                    if par and par:IsA("BasePart") then pp = par.Position
+                    elseif par and par:IsA("Attachment") then pp = par.WorldPosition
+                    elseif par and par:IsA("Model") then
+                        local cf = cfOf(par); pp = cf and cf.Position
                     end
-                    if allow then
-                        local pp = nil
-                        local par = d.Parent
-                        if par and par:IsA("BasePart") then pp = par.Position
-                        elseif par and par:IsA("Attachment") then pp = par.WorldPosition
-                        elseif par and par:IsA("Model") then
-                            local cf = cfOf(par); pp = cf and cf.Position
-                        end
-                        if pp and (pp-center).Magnitude <= radius then
-                            firePrompt(d)
-                            fired = true
-                        end
+                    if pp and (pp-center).Magnitude <= radius then
+                        firePrompt(d); fired = true
                     end
                 end
             end
@@ -560,35 +539,25 @@ local function fireDepositNearby(pos, radius)
     return fired
 end
 
--- ================= TOOL SELECTION =================
+-- ================= TOOL SELECTION (AXE ONLY) =================
 local function isFruitTool(t)
     if not t or not t:IsA("Tool") then return false end
     local tn = t.Name:lower()
-    if matchesAny(tn, BAT_WORDS) or matchesAny(tn, AXE_WORDS) then return false end
+    if matchesAny(tn, AXE_WORDS) then return false end
     return matchesAny(tn, FRUIT_WORDS)
 end
 
-local function toolMatchesKind(tool, kind)
+local function toolMatchesAxe(tool)
     if not tool or not tool:IsA("Tool") then return false end
     if isFruitTool(tool) then return false end
     local tn = tool.Name:lower()
-    if kind == "bat" then
-        if OPT.batToolName and OPT.batToolName ~= "" then
-            return tn == OPT.batToolName:lower()
-        end
-        if matchesAny(tn, AXE_WORDS) then return false end
-        return matchesAny(tn, BAT_WORDS)
-    elseif kind == "axe" then
-        if OPT.axeToolName and OPT.axeToolName ~= "" then
-            return tn == OPT.axeToolName:lower()
-        end
-        if matchesAny(tn, BAT_WORDS) then return false end
-        return matchesAny(tn, AXE_WORDS)
+    if OPT.axeToolName and OPT.axeToolName ~= "" then
+        return tn == OPT.axeToolName:lower()
     end
-    return false
+    return matchesAny(tn, AXE_WORDS)
 end
 
-local function findToolOfKind(kind)
+local function findAxe()
     local c = LP.Character
     if not c then return nil end
     local bp = LP:FindFirstChildOfClass("Backpack")
@@ -597,18 +566,15 @@ local function findToolOfKind(kind)
     table.insert(sources, c)
     for _,src in ipairs(sources) do
         for _,t in ipairs(src:GetChildren()) do
-            if toolMatchesKind(t, kind) then return t end
+            if toolMatchesAxe(t) then return t end
         end
     end
     for _,src in ipairs(sources) do
         for _,t in ipairs(src:GetChildren()) do
             if t:IsA("Tool") and not isFruitTool(t) then
                 local tn = t.Name:lower()
-                if tn:find("xp",1,true) or tn:find("bait",1,true) then
-                    -- skip item XP/bait
-                elseif kind == "bat" and not matchesAny(tn, AXE_WORDS) then
-                    return t
-                elseif kind == "axe" and not matchesAny(tn, BAT_WORDS) then
+                if not tn:find("xp",1,true) and not tn:find("bait",1,true)
+                   and not tn:find("seed",1,true) then
                     return t
                 end
             end
@@ -617,22 +583,19 @@ local function findToolOfKind(kind)
     return nil
 end
 
-local cachedEquipped = { bat=nil, axe=nil }
-
-local function equipToolKind(kind)
+local cachedAxe = nil
+local function equipAxe()
     local c = LP.Character
     if not c then return nil end
-    local cached = cachedEquipped[kind]
-    if cached and cached.Parent == c and cached:IsA("Tool") then
-        return cached
+    if cachedAxe and cachedAxe.Parent == c and cachedAxe:IsA("Tool") then
+        return cachedAxe
     end
     for _,it in ipairs(c:GetChildren()) do
-        if it:IsA("Tool") and toolMatchesKind(it, kind) then
-            cachedEquipped[kind] = it
-            return it
+        if it:IsA("Tool") and toolMatchesAxe(it) then
+            cachedAxe = it; return it
         end
     end
-    local target = findToolOfKind(kind)
+    local target = findAxe()
     if not target then return nil end
     local h = c:FindFirstChildOfClass("Humanoid")
     if h then pcall(function() h:EquipTool(target) end) end
@@ -642,14 +605,13 @@ local function equipToolKind(kind)
         task.wait(0.02)
     end
     if target.Parent == c then
-        cachedEquipped[kind] = target
-        return target
+        cachedAxe = target; return target
     end
     return nil
 end
 
-local function swingKind(kind)
-    local t = equipToolKind(kind)
+local function swingAxe()
+    local t = equipAxe()
     if not t then return false end
     pcall(function() t:Activate() end)
     pcall(function()
@@ -660,169 +622,331 @@ local function swingKind(kind)
     return true
 end
 
-local function selfCarrying()
-    local c = LP.Character
-    if not c then return false end
-    return isCarrying(c)
+-- ================= TREE SCORING =================
+local function promptIsTreeRelated(p)
+    if promptIsBlocked(p) then return false end
+    return true
 end
 
--- ================= DEPOSIT (STRICT & MAX 6 ATTEMPTS) =================
-local function carryToFinish()
-    guardStateLabel = "DEPOSIT"
-    local target = FINISH_POS or detectFinishStrict()
-    if not target then return end
-    walkTo(target, 20)
-
-    local attempts = 0
-    while alive and selfCarrying() and attempts < 6 do
-        attempts = attempts + 1
-        local _,_,r = parts()
-        if not r then break end
-        fireDepositNearby(r.Position, 12)
-        if not selfCarrying() then break end
-        -- geser tipis sekali saja kalau belum kena prompt
-        if attempts == 2 or attempts == 4 then
-            walkTo(r.Position + Vector3.new(rand(-2,2),0,rand(-2,2)), 2)
-        end
-        task.wait(0.35)
-    end
-    if selfCarrying() then
-        print("[YantoHub] ⚠ Masih bawa buah setelah 6x deposit → balik guard.")
-    end
-    task.wait(rand(0.2,0.4))
-end
-
--- ================= TREES =================
-local function zoneTrees(zi)
-    local zn = ZONES[zi]
-    if not zn then return nil end
-    local lobby = WS:FindFirstChild("Lobby")
-    if not lobby then return nil end
-    local tz = lobby:FindFirstChild("TreeZones")
-    if not tz then return nil end
-    local zf = tz:FindFirstChild(zn)
-    if not zf then return nil end
-    return zf:FindFirstChild("Trees")
-end
-
-local function treeReady(tree)
-    if not tree or not tree.Parent or not tree:IsA("Model") then return false end
-    if not cfOf(tree) then return false end
+local function scoreTree(tree, myPos)
+    if not tree or not tree.Parent then return -1 end
+    if not tree:IsA("Model") and not tree:IsA("BasePart") then return -1 end
+    local cf = cfOf(tree)
+    if not cf then return -1 end
+    local hasPrompt = false
     for _,d in ipairs(tree:GetDescendants()) do
-        if d:IsA("ProximityPrompt") and d.Enabled and not promptIsBlocked(d) then
-            return true
+        if d:IsA("ProximityPrompt") and d.Enabled and promptIsTreeRelated(d) then
+            hasPrompt = true; break
         end
     end
-    return false
-end
+    if not hasPrompt then return -1 end
 
-local function pickTree(zi)
-    local tf = zoneTrees(zi)
-    if not tf then return nil end
-    local ready = {}
-    for _,ch in ipairs(tf:GetChildren()) do
-        if treeReady(ch) then ready[#ready+1] = ch end
+    local score = 0
+    local ln = tree.Name:lower()
+    -- Mutation priority (skor tinggi = lebih menarik)
+    for i, w in ipairs(PRIORITY) do
+        if ln:find(w, 1, true) then
+            score = score + (200 - i * 5)
+            break
+        end
     end
-    if #ready==0 then return nil end
-    return ready[math.random(1,#ready)]
+    -- Attribute size/scale/growth
+    pcall(function()
+        local attrs = {"Size","Scale","Growth","Level","Tier","Rarity","Age","Stage"}
+        for _,an in ipairs(attrs) do
+            local v = tree:GetAttribute(an)
+            if type(v) == "number" then
+                score = score + v * 12
+            elseif type(v) == "string" then
+                local vl = v:lower()
+                for i, w in ipairs(PRIORITY) do
+                    if vl:find(w,1,true) then
+                        score = score + (50 - i * 2); break
+                    end
+                end
+            end
+        end
+    end)
+    -- Bounding box volume
+    pcall(function()
+        local _, sz = tree:GetBoundingBox()
+        if sz then
+            local vol = sz.X * sz.Y * sz.Z
+            score = score + math.min(vol * 0.005, 60)
+        end
+    end)
+    -- Distance penalty (lebih dekat lebih bagus)
+    score = score - (cf.Position - myPos).Magnitude * 0.15
+    return score
 end
 
--- ================= REMOTES =================
+local function scanBestTree(zStart, zEnd)
+    local _,_,r = parts()
+    if not r then return nil, -1 end
+    local myPos = r.Position
+    local best, bestScore = nil, 0
+    for z = zStart, zEnd do
+        local zn = ZONES[z]
+        if zn then
+            local lobby = WS:FindFirstChild("Lobby")
+            if lobby then
+                local tz = lobby:FindFirstChild("TreeZones")
+                if tz then
+                    local zf = tz:FindFirstChild(zn)
+                    if zf then
+                        local tf = zf:FindFirstChild("Trees")
+                        if tf then
+                            for _, tree in ipairs(tf:GetChildren()) do
+                                local sc = scoreTree(tree, myPos)
+                                if sc > bestScore then
+                                    best = tree
+                                    bestScore = sc
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestScore
+end
+
+-- ================= LOOP AUTO FARM =================
+local function loopAutoFarm()
+    if runFD then return end
+    runFD = true
+    for _=1,10 do
+        FINISH_POS = FINISH_POS or detectFinishStrict()
+        if FINISH_POS and FINISH_POS ~= RETURN_POS then break end
+        task.wait(0.5)
+    end
+    if not FINISH_POS then FINISH_POS = detectFinishStrict() end
+    if not TRAIN_POS then TRAIN_POS = detectFinishStrict() end
+
+    local axe = findAxe()
+    if not axe then
+        print("[YantoHub] ⚠ KAPAK tidak terdeteksi untuk Auto Farm!")
+    else
+        print("[YantoHub] ✔ Auto Farm KAPAK: "..axe.Name)
+    end
+
+    while alive and OPT.autoFarm do
+        farmState = "SCAN"
+        local zStart = math.clamp(tonumber(OPT.farmStart) or 1, 1, #ZONES)
+        local zEnd   = math.clamp(tonumber(OPT.farmEnd)   or #ZONES, 1, #ZONES)
+        if zStart > zEnd then zStart, zEnd = zEnd, zStart end
+
+        local tree, score = scanBestTree(zStart, zEnd)
+        if tree then
+            farmState = "CHOP:"..tree.Name
+            local cf = cfOf(tree)
+            if cf then
+                walkTo(cf.Position, 25)
+                local _,_,r = parts()
+                if r and (r.Position - cf.Position).Magnitude <= 18 then
+                    equipAxe()
+                    promptsNearFiltered(r.Position, tree, 10, "tree")
+                    local swings = math.random(3, 6)
+                    for _=1,swings do
+                        if not OPT.autoFarm or not tree.Parent then break end
+                        swingAxe()
+                        task.wait(rand(0.5, 1.0))
+                    end
+                    task.wait(rand(0.5, 1.0))
+
+                    farmState = "COLLECT"
+                    local _,_,r2 = parts()
+                    local fruits = fruitsNear(r2 and r2.Position, OPT.collectRadius or 18)
+                    for i=1,math.min(3, #fruits) do
+                        if not OPT.autoFarm or selfCarrying() then break end
+                        local f = fruits[i]
+                        if f.model.Parent then
+                            walkTo(f.pos, 10)
+                            local _,_,r3 = parts()
+                            if r3 then
+                                promptsNearFiltered(r3.Position, f.model, 8, "fruit")
+                            end
+                            task.wait(rand(0.5, 0.8))
+                        end
+                    end
+
+                    if selfCarrying() then
+                        farmState = "CARRY_DODGE"
+                        local target = FINISH_POS or detectFinishStrict()
+                        carryWithDodge(target)
+                        farmState = "DEPOSIT"
+                        for i=1,6 do
+                            if not OPT.autoFarm or not selfCarrying() then break end
+                            local _,_,r4 = parts()
+                            if not r4 then break end
+                            fireDepositNearby(r4.Position, 12)
+                            if not selfCarrying() then break end
+                            if i == 2 or i == 4 then
+                                local cur = parts()
+                                if cur then
+                                    local _,_,rr = parts()
+                                    walkTo(rr.Position + Vector3.new(rand(-2,2),0,rand(-2,2)), 2)
+                                end
+                            end
+                            task.wait(0.4)
+                        end
+                    end
+
+                    if OPT.autoFarm and TRAIN_POS then
+                        farmState = "RETURN_TRAIN"
+                        walkTo(TRAIN_POS, 25)
+                    end
+
+                    local dMin = tonumber(OPT.cycleDelayMin) or 2
+                    local dMax = tonumber(OPT.cycleDelayMax) or 6
+                    if dMin > dMax then dMin, dMax = dMax, dMin end
+                    farmState = "DELAY"
+                    task.wait(rand(dMin, dMax))
+                end
+            end
+        else
+            farmState = "NO_TREE"
+            task.wait(rand(2, 4))
+        end
+    end
+    farmState = "IDLE"
+    runFD = false
+end
+
+-- ================= CHOP ONLY =================
+local function loopChop()
+    if runCF then return end
+    runCF = true
+    for _=1,10 do
+        HOME_POS = detectFinishStrict()
+        if HOME_POS and HOME_POS~=RETURN_POS then break end
+        task.wait(0.5)
+    end
+    if not HOME_POS then HOME_POS = RETURN_POS end
+    while alive and OPT.chopFarm do
+        local zStart = math.clamp(tonumber(OPT.chopStart) or 1,1,#ZONES)
+        local zEnd   = math.clamp(tonumber(OPT.chopEnd)   or 3,1,#ZONES)
+        if zStart>zEnd then zStart,zEnd = zEnd,zStart end
+        local tree, score = scanBestTree(zStart, zEnd)
+        if tree then
+            local cf = cfOf(tree)
+            if cf then
+                walkTo(cf.Position,20)
+                local _,_,r = parts()
+                if r and (r.Position-cf.Position).Magnitude<=15 then
+                    equipAxe()
+                    promptsNearFiltered(r.Position,tree,8,"tree")
+                    for _=1,math.random(3,6) do
+                        if not OPT.chopFarm or not tree.Parent then break end
+                        swingAxe()
+                        task.wait(rand(0.35,0.7))
+                    end
+                    task.wait(rand(0.35,0.7))
+                end
+            end
+        else
+            task.wait(rand(2,4))
+        end
+    end
+    runCF = false
+end
+
+-- ================= COLLECT =================
+local function loopCollect()
+    if runCC then return end
+    runCC = true
+    while alive and OPT.autoCollect do
+        if OPT.autoFarm or selfCarrying() then
+            if selfCarrying() and not OPT.autoFarm then
+                local target = FINISH_POS or detectFinishStrict()
+                carryWithDodge(target)
+                for i=1,6 do
+                    if not selfCarrying() then break end
+                    local _,_,r = parts()
+                    if not r then break end
+                    fireDepositNearby(r.Position, 12)
+                    task.wait(0.4)
+                end
+            end
+            task.wait(0.4)
+        else
+            local _,_,r = parts()
+            if not r then
+                task.wait(1)
+            else
+                local list = fruitsNear(r.Position, OPT.collectRadius or 18)
+                if #list>0 then
+                    local f = list[1]
+                    walkTo(f.pos,8)
+                    local _,_,r3 = parts()
+                    if r3 then promptsNearFiltered(r3.Position, f.model, 8, "fruit") end
+                    task.wait(rand(0.35,0.6))
+                    if selfCarrying() then
+                        local target = FINISH_POS or detectFinishStrict()
+                        carryWithDodge(target)
+                        for i=1,6 do
+                            if not selfCarrying() then break end
+                            local _,_,r4 = parts()
+                            if not r4 then break end
+                            fireDepositNearby(r4.Position, 12)
+                            task.wait(0.4)
+                        end
+                    end
+                else
+                    task.wait(rand(0.4,0.8))
+                end
+            end
+        end
+    end
+    runCC = false
+end
+
+-- ================= FEED / TRAIN / HOP =================
 local REMOTE_CACHE = {}
 local function findRemote(name)
     local cached = REMOTE_CACHE[name]
     if cached and cached.Parent then return cached end
     local ln = name:lower()
     for _,d in ipairs(RS:GetDescendants()) do
-        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction"))
-           and d.Name:lower()==ln then
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) and d.Name:lower()==ln then
             REMOTE_CACHE[name] = d; return d
         end
     end
     for _,d in ipairs(RS:GetDescendants()) do
-        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction"))
-           and d.Name:lower():find("^"..ln) then
+        if (d:IsA("RemoteEvent") or d:IsA("RemoteFunction")) and d.Name:lower():find("^"..ln) then
             REMOTE_CACHE[name] = d; return d
         end
     end
     return nil
 end
-
 local function fireRemote(r,...)
     if not r then return end
-    if r:IsA("RemoteEvent") then
-        pcall(r.FireServer,r,...)
-    else
-        pcall(r.InvokeServer,r,...)
+    if r:IsA("RemoteEvent") then pcall(r.FireServer,r,...)
+    else pcall(r.InvokeServer,r,...) end
+end
+
+local function loopFeed()
+    if runAF then return end
+    runAF = true
+    local rFeed = findRemote("feed")
+    local rPet  = findRemote("equipbest")
+    while alive and OPT.autoFeed do
+        fireRemote(rFeed); fireRemote(rPet)
+        task.wait(rand(1.5,2.5))
     end
+    runAF = false
 end
 
--- ================= REDEEM =================
-local CODES = {"CHRISTMAS","METEOR","SANTA"}
-local function redeemCodes()
-    local r = findRemote("code") or findRemote("redeem")
-    if not r then return 0 end
-    local n = 0
-    for _,code in ipairs(CODES) do
-        fireRemote(r,code)
-        task.wait(rand(0.8,1.5))
-        n = n+1
+local function loopTrain()
+    if runTR then return end
+    runTR = true
+    local rTrain = findRemote("train") or findRemote("upgrade")
+    while alive and OPT.autoTrain do
+        fireRemote(rTrain)
+        task.wait(rand(2,3))
     end
-    return n
-end
-
--- ================= FPS / AFK =================
-local function fpsOn()
-    pcall(function()
-        savedFx.b  = Lighting.Brightness
-        savedFx.gs = Lighting.GlobalShadows
-        savedFx.fe = Lighting.FogEnd
-        savedFx.fx = {}
-        for _,e in ipairs(Lighting:GetChildren()) do
-            if e:IsA("PostEffect") then
-                savedFx.fx[e] = e.Enabled
-                e.Enabled = false
-            end
-        end
-    end)
-    if type(setfpscap)=="function" then setfpscap(30) end
-    pcall(function()
-        Lighting.GlobalShadows = false
-        Lighting.FogEnd = 100000
-        Lighting.Brightness = 2
-    end)
-end
-
-local function fpsOff()
-    if type(setfpscap)=="function" then setfpscap(0) end
-    pcall(function()
-        if savedFx.b  then Lighting.Brightness = savedFx.b end
-        if savedFx.gs~=nil then Lighting.GlobalShadows = savedFx.gs end
-        if savedFx.fe then Lighting.FogEnd = savedFx.fe end
-        if savedFx.fx then
-            for e,v in pairs(savedFx.fx) do
-                if e.Parent then e.Enabled = v end
-            end
-        end
-    end)
-    savedFx = {}
-end
-
-local idleConn = nil
-local function afkOn()
-    if idleConn then return end
-    idleConn = track(LP.Idled:Connect(function()
-        pcall(function()
-            VU:CaptureController()
-            VU:ClickButton2(Vector2.new(0,0),WS.CurrentCamera.CFrame)
-        end)
-    end))
-end
-local function afkOff()
-    if idleConn then
-        pcall(function() idleConn:Disconnect() end)
-        idleConn = nil
-    end
+    runTR = false
 end
 
 -- ================= HOP / REJOIN =================
@@ -863,9 +987,7 @@ local function hopBusy()
         local list = serverList()
         local cands = {}
         for _,s in ipairs(list) do
-            if s.playing>=OPT.hopMin and s.playing<=OPT.hopMax then
-                cands[#cands+1] = s
-            end
+            if s.playing>=OPT.hopMin and s.playing<=OPT.hopMax then cands[#cands+1]=s end
         end
         if #cands>0 then
             local pick = cands[math.random(1,#cands)]
@@ -874,7 +996,7 @@ local function hopBusy()
             end)
             if ok2 then
                 done = true
-                task.delay(10,function() if isHopping then isHopping = false end end)
+                task.delay(10,function() if isHopping then isHopping=false end end)
                 break
             end
         end
@@ -896,370 +1018,6 @@ pcall(function()
     end))
 end)
 
--- ================= CHASE & BONK =================
-local function chaseAndBonkStrict(tgt)
-    local snap = snapFruits()
-    local startTime = os.clock()
-    local timeout = 18
-    local hitCount = 0
-    local lastPos = tgt.root.Position
-    local warnedBat = false
-    local targetName = tgt.player.Name
-
-    local speedState = { lastPos=tgt.root.Position, lastT=os.clock(), smoothed=16 }
-    local airTime = 0
-    local speedHackLogged = false
-
-    guardStateLabel = "CHASE:"..targetName
-    if not OPT.adaptSpeed then applyGuardSpeed() end
-
-    while alive and OPT.lineGuard do
-        if selfCarrying() then return "SELF_CARRY", {}, lastPos end
-        if os.clock() - startTime > timeout then return "TIMEOUT", {}, lastPos end
-
-        local _, h, r = parts()
-        if not h or not r then return "STOP", {}, lastPos end
-
-        local c = tgt.player.Character
-        if not c or not c.Parent then return "LOST", {}, lastPos end
-        local tRoot = c:FindFirstChild("HumanoidRootPart")
-        local tHum  = c:FindFirstChildOfClass("Humanoid")
-        if not tRoot or not tHum or tHum.Health <= 0 then
-            return "DEAD", {}, lastPos
-        end
-
-        local tPos = tRoot.Position
-        lastPos = tPos
-
-        local distFromGuard = GUARD_POS and (tPos - GUARD_POS).Magnitude or 0
-        if distFromGuard > (OPT.chaseMaxDist or 180) then
-            return "ESCAPED", {}, tPos
-        end
-
-        local stillCarry = isCarrying(c)
-        if not stillCarry then
-            local dropped = newFruits(snap, tPos, 25)
-            if #dropped == 0 then dropped = fruitsNear(tPos, 25) end
-            return "DROPPED", dropped, tPos
-        end
-
-        local targetSpeed = measureTargetSpeed(tRoot, tHum, speedState)
-        if targetSpeed > 40 and not speedHackLogged then
-            speedHackLogged = true
-            print(string.format(
-                "[YantoHub] ⚡ Target cepat: %s | ~%.0f stud/s",
-                targetName, targetSpeed))
-        end
-
-        if OPT.adaptSpeed then
-            applyAdaptiveSpeed(h, targetSpeed * 1.15 + 4)
-        end
-
-        local dy = tPos.Y - r.Position.Y
-        if OPT.verticalReachCheck and dy > (OPT.maxVerticalDiff or 12) then
-            airTime = airTime + 0.15
-            local under = Vector3.new(tPos.X, r.Position.Y, tPos.Z)
-            h:MoveTo(under)
-            if (r.Position - under).Magnitude < 6 then
-                pcall(function() h:ChangeState(Enum.HumanoidStateType.Jumping) end)
-            end
-            if airTime >= 6 then
-                print("[YantoHub] ⚠ Target ngambang > 6s → UNREACHABLE, skip.")
-                return "UNREACHABLE", {}, tPos
-            end
-            task.wait(0.15)
-        else
-            airTime = 0
-            local moveTarget = tPos
-            if OPT.leadPredict then
-                local vel = tRoot.AssemblyLinearVelocity or tRoot.Velocity
-                local flatVel = Vector3.new(vel.X, 0, vel.Z)
-                local dist = (tPos - r.Position).Magnitude
-                local mySpd = math.max(h.WalkSpeed, 1)
-                local eta = math.clamp(dist / mySpd, 0, 0.6)
-                moveTarget = tPos + flatVel * eta
-            end
-            h:MoveTo(moveTarget)
-
-            local realFlatDist = Vector3.new(
-                tPos.X - r.Position.X, 0, tPos.Z - r.Position.Z).Magnitude
-
-            if realFlatDist <= (OPT.hitRange or 7) then
-                if swingKind("bat") then
-                    hitCount = hitCount + 1
-                else
-                    if not warnedBat then
-                        warnedBat = true
-                        print("[YantoHub] ⚠ PENTUNGAN tidak ditemukan!")
-                    end
-                end
-                task.wait(math.clamp((OPT.bonkCooldown or 100)/1000, 0.05, 0.4))
-            else
-                task.wait(0.05)
-            end
-        end
-    end
-    return "STOP", {}, lastPos
-end
-
-local function collectDroppedStrict(snap, refPos)
-    guardStateLabel = "COLLECT_DROP"
-    local fruits = {}
-    for i=1,8 do
-        if not alive then break end
-        if selfCarrying() then return end
-        local _,_,r = parts()
-        local ref = (r and r.Position) or refPos
-        fruits = newFruits(snap, refPos or ref, 25)
-        if #fruits == 0 and ref then fruits = fruitsNear(ref, 20) end
-        if #fruits > 0 then break end
-        task.wait(0.2)
-    end
-    for i=1,math.min(2,#fruits) do
-        if not alive or selfCarrying() then break end
-        local f = fruits[i]
-        if f.model and f.model.Parent then
-            walkTo(f.pos, 10)
-            local _,_,r = parts()
-            if r then
-                -- HANYA fire prompt pada model buah itu sendiri
-                promptsNearFiltered(r.Position, f.model, 8, "fruit")
-            end
-            task.wait(rand(0.35,0.6))
-            if selfCarrying() then break end
-        end
-    end
-end
-
--- ================= LOOP GUARD =================
-local function loopGuard()
-    if runLG then return end
-    runLG = true
-    for _=1,10 do
-        GUARD_POS = GUARD_POS or detectGuard()
-        if GUARD_POS and GUARD_POS~=RETURN_POS then break end
-        task.wait(0.5)
-    end
-    if not GUARD_POS then GUARD_POS = RETURN_POS end
-    if not FINISH_POS then FINISH_POS = detectFinishStrict() end
-    walkTo(GUARD_POS, 15)
-    nextRest = os.time() + rand(8,12)*60
-
-    local bat = findToolOfKind("bat")
-    if not bat then
-        print("[YantoHub] ⚠ PENTUNGAN tidak terdeteksi!")
-    else
-        print("[YantoHub] ✔ Guard PENTUNGAN: "..bat.Name)
-    end
-
-    while alive and OPT.lineGuard do
-        if selfCarrying() then
-            restoreWalkSpeed()
-            carryToFinish()
-            guardStateLabel = "RETURN_GUARD"
-            walkTo(GUARD_POS, 20)
-            task.wait(0.8)
-        else
-            local tgts = targetsFromGuard()
-            if #tgts > 0 then
-                local t = tgts[1]
-                task.wait(0.05)
-                local snap = snapFruits()
-                local res, dropped, tPos = chaseAndBonkStrict(t)
-
-                if res == "SELF_CARRY" then
-                    restoreWalkSpeed()
-                    carryToFinish()
-                    guardStateLabel = "RETURN_GUARD"
-                    walkTo(GUARD_POS, 20)
-                    task.wait(0.8)
-                elseif res == "DROPPED" then
-                    restoreWalkSpeed()
-                    collectDroppedStrict(snap, tPos)
-                    if selfCarrying() then
-                        carryToFinish()
-                    end
-                    guardStateLabel = "RETURN_GUARD"
-                    walkTo(GUARD_POS, 20)
-                    task.wait(0.6)
-                else
-                    restoreWalkSpeed()
-                    if res == "ESCAPED" then
-                        print("[YantoHub] Target lolos -> balik guard.")
-                    elseif res == "UNREACHABLE" then
-                        print("[YantoHub] Target ngambang -> skip, balik guard.")
-                    end
-                    guardStateLabel = "RETURN_GUARD"
-                    walkTo(GUARD_POS, 20)
-                    task.wait(res == "UNREACHABLE" and 3.0 or 1.0)
-                end
-            else
-                local _,_,r = parts()
-                if r then
-                    local near = fruitsNear(r.Position, 10)
-                    if #near > 0 then
-                        guardStateLabel = "COLLECT_NEAR"
-                        local f = near[1]
-                        walkTo(f.pos, 8)
-                        local _,_,r3 = parts()
-                        if r3 then
-                            promptsNearFiltered(r3.Position, f.model, 8, "fruit")
-                        end
-                        task.wait(rand(0.35,0.6))
-                        if selfCarrying() then
-                            carryToFinish()
-                            walkTo(GUARD_POS, 20)
-                            task.wait(0.5)
-                        else
-                            walkTo(GUARD_POS, 15)
-                        end
-                    else
-                        guardStateLabel = "GUARD_LINE"
-                        restoreWalkSpeed()
-                        if (r.Position - GUARD_POS).Magnitude > 6 then
-                            walkTo(GUARD_POS, 15)
-                        end
-                        task.wait(0.12)
-                    end
-                else
-                    task.wait(0.5)
-                end
-            end
-        end
-    end
-    restoreWalkSpeed()
-    guardStateLabel = "IDLE"
-    runLG = false
-end
-
--- ================= CHOP =================
-local function loopChop()
-    if runCF then return end
-    runCF = true
-    for _=1,10 do
-        HOME_POS = detectFinishStrict()
-        if HOME_POS and HOME_POS~=RETURN_POS then break end
-        task.wait(0.5)
-    end
-    if not HOME_POS then HOME_POS = RETURN_POS end
-    local axe = findToolOfKind("axe")
-    if not axe then
-        print("[YantoHub] ⚠ KAPAK tidak terdeteksi untuk Chop.")
-    else
-        print("[YantoHub] ✔ Chop KAPAK: "..axe.Name)
-    end
-
-    while alive and OPT.chopFarm do
-        if selfCarrying() then
-            carryToFinish()
-            walkTo(HOME_POS, 20)
-        end
-        local zStart = math.clamp(tonumber(OPT.chopStart) or 1,1,#ZONES)
-        local zEnd   = math.clamp(tonumber(OPT.chopEnd)   or 3,1,#ZONES)
-        if zStart>zEnd then zStart,zEnd = zEnd,zStart end
-        local tree = nil
-        for z=zStart,zEnd do
-            tree = pickTree(z)
-            if tree then break end
-        end
-        if tree then
-            local cf = cfOf(tree)
-            if cf then
-                walkTo(cf.Position,20)
-                local _,_,r = parts()
-                if r and (r.Position-cf.Position).Magnitude<=15 then
-                    equipToolKind("axe")
-                    promptsNearFiltered(r.Position,tree,8,"tree")
-                    for _=1,math.random(3,6) do
-                        if not OPT.chopFarm or not tree.Parent then break end
-                        swingKind("axe")
-                        task.wait(rand(0.35,0.7))
-                    end
-                    task.wait(rand(0.35,0.7))
-                    local _,_,r2 = parts()
-                    local fruits = fruitsNear(r2 and r2.Position,15)
-                    for i=1,math.min(2,#fruits) do
-                        if not OPT.chopFarm or selfCarrying() then break end
-                        local f = fruits[i]
-                        if f.model.Parent then
-                            walkTo(f.pos,8)
-                            local _,_,r3 = parts()
-                            if r3 then
-                                promptsNearFiltered(r3.Position, f.model, 8, "fruit")
-                            end
-                            task.wait(rand(0.35,0.6))
-                        end
-                    end
-                    if selfCarrying() then carryToFinish() end
-                    walkTo(HOME_POS,20)
-                    task.wait(rand(0.3,0.6))
-                end
-            end
-        else
-            task.wait(rand(2,4))
-        end
-    end
-    runCF = false
-end
-
--- ================= COLLECT =================
-local function loopCollect()
-    if runCC then return end
-    runCC = true
-    while alive and OPT.autoCollect do
-        if OPT.lineGuard or selfCarrying() then
-            if selfCarrying() and not OPT.lineGuard then
-                carryToFinish()
-            end
-            task.wait(0.4)
-        else
-            local _,_,r = parts()
-            if not r then
-                task.wait(1)
-            else
-                local list = fruitsNear(r.Position,25)
-                if #list>0 then
-                    local f = list[1]
-                    walkTo(f.pos,8)
-                    local _,_,r3 = parts()
-                    if r3 then
-                        promptsNearFiltered(r3.Position, f.model, 8, "fruit")
-                    end
-                    task.wait(rand(0.35,0.6))
-                    if selfCarrying() then carryToFinish() end
-                else
-                    task.wait(rand(0.4,0.8))
-                end
-            end
-        end
-    end
-    runCC = false
-end
-
--- ================= FEED / TRAIN / HOP =================
-local function loopFeed()
-    if runAF then return end
-    runAF = true
-    local rFeed = findRemote("feed")
-    local rPet  = findRemote("equipbest")
-    while alive and OPT.autoFeed do
-        fireRemote(rFeed); fireRemote(rPet)
-        task.wait(rand(1.5,2.5))
-    end
-    runAF = false
-end
-
-local function loopTrain()
-    if runTR then return end
-    runTR = true
-    local rTrain = findRemote("train") or findRemote("upgrade")
-    while alive and OPT.autoTrain do
-        fireRemote(rTrain)
-        task.wait(rand(2,3))
-    end
-    runTR = false
-end
-
 local function loopHop()
     if runHW then return end
     runHW = true
@@ -1272,6 +1030,59 @@ local function loopHop()
     runHW = false
 end
 
+-- ================= FPS / AFK =================
+local function fpsOn()
+    pcall(function()
+        savedFx.b = Lighting.Brightness
+        savedFx.gs = Lighting.GlobalShadows
+        savedFx.fe = Lighting.FogEnd
+        savedFx.fx = {}
+        for _,e in ipairs(Lighting:GetChildren()) do
+            if e:IsA("PostEffect") then
+                savedFx.fx[e] = e.Enabled; e.Enabled = false
+            end
+        end
+    end)
+    if type(setfpscap)=="function" then setfpscap(30) end
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 100000
+        Lighting.Brightness = 2
+    end)
+end
+
+local function fpsOff()
+    if type(setfpscap)=="function" then setfpscap(0) end
+    pcall(function()
+        if savedFx.b then Lighting.Brightness = savedFx.b end
+        if savedFx.gs~=nil then Lighting.GlobalShadows = savedFx.gs end
+        if savedFx.fe then Lighting.FogEnd = savedFx.fe end
+        if savedFx.fx then
+            for e,v in pairs(savedFx.fx) do
+                if e.Parent then e.Enabled = v end
+            end
+        end
+    end)
+    savedFx = {}
+end
+
+local idleConn = nil
+local function afkOn()
+    if idleConn then return end
+    idleConn = track(LP.Idled:Connect(function()
+        pcall(function()
+            VU:CaptureController()
+            VU:ClickButton2(Vector2.new(0,0),WS.CurrentCamera.CFrame)
+        end)
+    end))
+end
+local function afkOff()
+    if idleConn then
+        pcall(function() idleConn:Disconnect() end)
+        idleConn = nil
+    end
+end
+
 -- ================= UI =================
 local parent
 do
@@ -1280,7 +1091,7 @@ do
     else parent = LP:WaitForChild("PlayerGui") end
 end
 pcall(function()
-    for _,n in ipairs({"YantoHub9","YantoHub8","YantoHubGalaxy"}) do
+    for _,n in ipairs({"YantoHub9","YantoHub8","YantoHubGalaxy","YantoHub10"}) do
         local o = parent:FindFirstChild(n)
         if o then o:Destroy() end
     end
@@ -1304,7 +1115,7 @@ local function stk(i,col,th,tr)
     return mk("UIStroke",{Color=col,Thickness=th or 1,Transparency=tr or 0},i)
 end
 
-local gui = mk("ScreenGui",{Name="YantoHub9",ResetOnSpawn=false,
+local gui = mk("ScreenGui",{Name="YantoHub10",ResetOnSpawn=false,
     IgnoreGuiInset=true,DisplayOrder=999})
 gui.Parent = parent
 
@@ -1317,7 +1128,7 @@ crn(main,16); stk(main,C.line,1.2,0.3)
 local header = mk("Frame",{Size=UDim2.new(1,0,0,40),BackgroundTransparency=1},main)
 mk("TextLabel",{BackgroundTransparency=1,Position=UDim2.new(0,14,0,0),
     Size=UDim2.new(1,-70,1,0),Font=Enum.Font.GothamBold,TextSize=15,
-    Text="✦ YantoHub v9.8",TextColor3=C.neon,
+    Text="✦ YantoHub v10.0",TextColor3=C.neon,
     TextXAlignment=Enum.TextXAlignment.Left},header)
 
 local minBtn = mk("TextButton",{AnchorPoint=Vector2.new(1,0.5),
@@ -1451,11 +1262,8 @@ local function addToggle(page,label,key)
     row.Activated:Connect(function()
         OPT[key] = not OPT[key]
         apply(OPT[key]); saveConfig()
-        if key=="lineGuard" and OPT[key] then
-            if not GUARD_POS then GUARD_POS = detectGuard() end
-            spawnLoop(function() return runLG end, loopGuard)
-        elseif key=="lineGuard" and not OPT[key] then
-            restoreWalkSpeed()
+        if key=="autoFarm" and OPT[key] then
+            spawnLoop(function() return runFD end, loopAutoFarm)
         elseif key=="chopFarm" and OPT[key] then
             spawnLoop(function() return runCF end, loopChop)
         elseif key=="autoCollect" and OPT[key] then
@@ -1510,9 +1318,7 @@ local function addSlider(page,label,key,min,max)
     local function fromX(x)
         local a = math.clamp((x-trk.AbsolutePosition.X)/trk.AbsoluteSize.X,0,1)
         local v = math.floor(min+(max-min)*a+0.5)
-        if v~=OPT[key] then
-            OPT[key] = v; apply(v); saveConfig()
-        end
+        if v~=OPT[key] then OPT[key] = v; apply(v); saveConfig() end
     end
     trk.InputBegan:Connect(function(i)
         if i.UserInputType==Enum.UserInputType.MouseButton1
@@ -1544,22 +1350,21 @@ local function addButton(page,label,fn,col)
     b.Activated:Connect(function() task.spawn(function() pcall(fn) end) end)
 end
 
-addToggle(pageFarm,"🛡️ Line Guard (PENTUNGAN + CARRIER ONLY)","lineGuard")
-addToggle(pageFarm,"🪓 Chop Farm (KAPAK, multi-zone)","chopFarm")
-addToggle(pageFarm,"🧺 Auto Collect (pause saat Guard ON)","autoCollect")
-addSlider(pageFarm,"Guard Radius (deteksi)","guardRadius",10,50)
-addSlider(pageFarm,"Chase Max Dist","chaseMaxDist",40,250)
-addSlider(pageFarm,"Hit Range","hitRange",4,12)
-addSlider(pageFarm,"Bonk Cooldown (ms)","bonkCooldown",50,400)
-addSlider(pageFarm,"Guard Speed (fixed)","guardSpeed",16,48)
-addToggle(pageFarm,"⚡ Adapt Speed (ikut target)","adaptSpeed")
-addSlider(pageFarm,"Max Adapt Speed","maxAdaptSpeed",40,150)
-addToggle(pageFarm,"🎯 Lead Prediction","leadPredict")
-addToggle(pageFarm,"🚁 Anti-Fly (skip ngambang)","verticalReachCheck")
-addSlider(pageFarm,"Max Vertical Diff","maxVerticalDiff",6,25)
+-- FARM TAB
+addToggle(pageFarm,"🌾 Auto Farm (pilih pohon terbaik)","autoFarm")
+addSlider(pageFarm,"Farm Dari Zona","farmStart",1,25)
+addSlider(pageFarm,"Farm Sampai Zona","farmEnd",1,25)
+addSlider(pageFarm,"Cycle Delay Min (s)","cycleDelayMin",1,30)
+addSlider(pageFarm,"Cycle Delay Max (s)","cycleDelayMax",1,60)
+addToggle(pageFarm,"🥷 Carry Dodge (hindari player)","carryDodge")
+addSlider(pageFarm,"Dodge Radius","dodgeRadius",5,30)
+addSlider(pageFarm,"Collect Radius","collectRadius",5,40)
+addToggle(pageFarm,"🪓 Chop Only (khusus motong)","chopFarm")
 addSlider(pageFarm,"Chop Dari Zona","chopStart",1,25)
 addSlider(pageFarm,"Chop Sampai Zona","chopEnd",1,25)
+addToggle(pageFarm,"🧺 Auto Collect (pause saat Farm)","autoCollect")
 
+-- SETTINGS TAB
 addToggle(pageSet,"🥚 Auto Feed Telur","autoFeed")
 addToggle(pageSet,"🏋️ Auto Training","autoTrain")
 addToggle(pageSet,"🌐 Auto Hop (server sepi)","autoHop")
@@ -1570,27 +1375,36 @@ addSlider(pageSet,"Hop Kalau Player <=","hopBelow",2,8)
 addSlider(pageSet,"Hop Target Min","hopMin",2,20)
 addSlider(pageSet,"Hop Target Max","hopMax",5,30)
 
-addButton(pageMisc,"📍 Set Guard Spot (posisi sekarang)",function()
-    GUARD_POS = detectGuard(); saveConfig()
-end)
+-- MISC TAB
 addButton(pageMisc,"🏁 Set Finish Spot (garis finish buah)",function()
     local _,_,r = parts()
     if r then FINISH_POS = r.Position; saveConfig() end
 end)
-addButton(pageMisc,"🎁 Redeem Kode Sekarang",function() redeemCodes() end)
+addButton(pageMisc,"🏋️ Set Train Spot (lokasi training)",function()
+    local _,_,r = parts()
+    if r then TRAIN_POS = r.Position; saveConfig() end
+end)
+addButton(pageMisc,"🎁 Redeem Kode Sekarang",function()
+    local r = findRemote("code") or findRemote("redeem")
+    if r then
+        for _,code in ipairs({"CHRISTMAS","METEOR","SANTA"}) do
+            fireRemote(r,code)
+            task.wait(rand(0.8,1.5))
+        end
+    end
+end)
 addButton(pageMisc,"🔁 Rejoin Sekarang",function() rejoinNow() end)
 addButton(pageMisc,"🔍 Cek Tool & Carry",function()
-    local bat = findToolOfKind("bat")
-    local axe = findToolOfKind("axe")
+    local axe = findAxe()
     print("[YantoHub] === TOOL & CARRY CHECK ===")
-    print("  BAT detect :", bat and bat.Name or "❌ TIDAK ADA")
     print("  AXE detect :", axe and axe.Name or "❌ TIDAK ADA")
     print("  selfCarry  :", tostring(selfCarrying()))
+    print("  FINISH_POS :", FINISH_POS and ("SET @ "..tostring(FINISH_POS)) or "BELUM")
+    print("  TRAIN_POS  :", TRAIN_POS and ("SET @ "..tostring(TRAIN_POS)) or "BELUM")
 end)
 addButton(pageMisc,"⏸️ Matikan Semua Farm",function()
-    local keys = {"lineGuard","chopFarm","autoCollect","autoFeed","autoTrain"}
+    local keys = {"autoFarm","chopFarm","autoCollect","autoFeed","autoTrain"}
     for _,k in ipairs(keys) do OPT[k] = false end
-    restoreWalkSpeed()
     saveConfig()
     for _,k in ipairs(keys) do
         if toggles[k] then toggles[k](false) end
@@ -1598,7 +1412,6 @@ addButton(pageMisc,"⏸️ Matikan Semua Farm",function()
 end)
 addButton(pageMisc,"✕ Hapus UI",function()
     alive = false
-    restoreWalkSpeed()
     for _,c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(fpsOff); pcall(afkOff); saveConfig()
     pcall(function() gui:Destroy() end)
@@ -1607,17 +1420,14 @@ end,C.bad)
 -- ================= STATUS =================
 local function refreshStatus()
     pcall(function()
-        local bat = findToolOfKind("bat")
-        local batStr = bat and bat.Name or "❌"
+        local axe = findAxe()
+        local axeStr = axe and axe.Name or "❌"
         local sc = selfCarrying() and "YA" or "TIDAK"
-        local adaptStr = OPT.adaptSpeed
-            and ("ADAPT max "..(OPT.maxAdaptSpeed or 90))
-            or ("FIX "..(OPT.guardSpeed or 32))
         statusLbl.Text = string.format(
-            "State: %s | SelfCarry: %s\nBat: %s | Speed: %s\nGuard:%s | Finish:%s",
-            guardStateLabel, sc, batStr, adaptStr,
-            GUARD_POS and "SET" or "BELUM",
-            FINISH_POS and "SET" or "BELUM")
+            "State: %s | SelfCarry: %s\nAxe: %s\nFinish:%s | Train:%s",
+            farmState, sc, axeStr,
+            FINISH_POS and "SET" or "BELUM",
+            TRAIN_POS and "SET" or "BELUM")
     end)
 end
 
@@ -1633,10 +1443,7 @@ task.spawn(function()
     task.wait(3)
     if OPT.antiAfk then afkOn() end
     if OPT.fps then fpsOn() end
-    if OPT.lineGuard then
-        if not GUARD_POS then GUARD_POS = detectGuard() end
-        task.spawn(loopGuard)
-    end
+    if OPT.autoFarm then task.spawn(loopAutoFarm) end
     if OPT.chopFarm then task.spawn(loopChop) end
     if OPT.autoCollect then task.spawn(loopCollect) end
     if OPT.autoFeed then task.spawn(loopFeed) end
@@ -1653,8 +1460,7 @@ end)
 
 track(LP.CharacterAdded:Connect(function()
     task.wait(2)
-    cachedEquipped.bat = nil
-    cachedEquipped.axe = nil
+    cachedAxe = nil
     if alive then
         saveConfig()
         if OPT.antiAfk then afkOn() end
@@ -1663,11 +1469,10 @@ end))
 
 env.__YantoHubCleanup = function()
     alive = false
-    restoreWalkSpeed()
     pcall(fpsOff); pcall(afkOff); saveConfig()
     for _,c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     conns = {}
     pcall(function() gui:Destroy() end)
 end
 
-print("[YantoHub v9.8] OK | STRICT PROMPT FILTER | NO BACKPACK SCAN | Guard=Bat+CarrierOnly")
+print("[YantoHub v10.0] OK | AUTO FARM + DODGE CARRY | Guard REMOVED")
