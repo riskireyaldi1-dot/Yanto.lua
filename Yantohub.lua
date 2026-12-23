@@ -1,4 +1,4 @@
---[[ YANTO HUB v16
+--[[ YANTO HUB v18
   - Ambil buah dari WS.GroundFruits lewat prompt "Pick up"
   - Pilih buah: XP terbesar > mutasi > ukuran > jarak (termasuk buah di dekat kita)
   - Zona dibaca dari TreeZones, tunggul (pohon tanpa buah) dilewati
@@ -297,18 +297,21 @@ local function steer(from, dir)
 end
 
 local function computePath(from, to)
-    local tries = { {3, 8, not selfCarrying()}, {2, 5, true} }
+    local tries = { {3, false}, {2, false}, {2, true} }
     for _,t in ipairs(tries) do
-        local path = PFS:CreatePath({AgentRadius=t[1], AgentHeight=t[2],
-            AgentCanJump=t[3], AgentCanClimb=false, WaypointSpacing=6})
+        local path = PFS:CreatePath({AgentRadius=t[1], AgentHeight=6,
+            AgentCanJump=t[2], AgentCanClimb=false, WaypointSpacing=6})
         local ok = pcall(function() path:ComputeAsync(from, to) end)
         if ok and path.Status == Enum.PathStatus.Success then
-            local list = {}
-            for _,w in ipairs(path:GetWaypoints()) do list[#list+1] = w.Position end
-            return list
+            local list, jumps = {}, {}
+            for i,w in ipairs(path:GetWaypoints()) do
+                list[i] = w.Position
+                if w.Action == Enum.PathWaypointAction.Jump then jumps[i] = true end
+            end
+            return list, jumps
         end
     end
-    return {to}
+    return {to}, {}
 end
 
 local function navigate(target, timeout, keep, reach)
@@ -316,7 +319,8 @@ local function navigate(target, timeout, keep, reach)
     reach = reach or 5
     WALK_ID = WALK_ID + 1
     local id, t0 = WALK_ID, os.clock()
-    local wps, idx, made = nil, 1, 0
+    local wps, idx, made, jumps = nil, 1, 0, {}
+    local stucks = 0
     local mark, markT, stage = nil, os.clock(), 0
     while alive and WALK_ID == id and os.clock() - t0 < (timeout or 40) do
         if keep and not keep() then return false end
@@ -324,27 +328,39 @@ local function navigate(target, timeout, keep, reach)
         if not h then return false end
         local pos = r.Position
         if flat(pos, target).Magnitude <= reach then return true end
-        if not wps or idx > #wps or (os.clock() - made > 3 and flat(pos, wps[idx]).Magnitude > 25) then
-            wps, idx, made = computePath(pos, target), 1, os.clock()
+        if not wps or idx > #wps or (os.clock() - made > 3 and flat(pos, wps[idx]).Magnitude > math.max(40, h.WalkSpeed)) then
+            wps, jumps = computePath(pos, target)
+            idx, made = 1, os.clock()
             mark, markT = pos, os.clock()
         end
         -- lewati titik yang sudah dekat / sudah terlewat karena tergeser
-        while idx < #wps and (flat(pos, wps[idx]).Magnitude <= 4
+        local look = math.clamp(h.WalkSpeed*0.2, 4, 12)
+        while idx < #wps and (flat(pos, wps[idx]).Magnitude <= look
               or flat(pos, wps[idx+1]).Magnitude < flat(wps[idx], wps[idx+1]).Magnitude) do
             idx = idx + 1
+            if jumps[idx] then h.Jump = true end
         end
         local goal = wps[idx]
         local f = flat(pos, goal)
-        if idx == #wps and f.Magnitude <= math.max(reach, 2) then goal = target; f = flat(pos, goal) end
         local dir = f.Magnitude > 0.1 and f.Unit or Vector3.new(1,0,0)
+        local j = idx
+        while j < #wps and not jumps[j] and not jumps[j+1] do
+            local n = flat(pos, wps[j+1])
+            if n.Magnitude < 0.1 or n.Unit:Dot(dir) < 0.985 then break end
+            j = j + 1
+        end
+        goal = wps[j]
+        if j == #wps and flat(goal, target).Magnitude <= reach + 4 then goal = target end
         local turn = OPT.carryDodge and (returning or selfCarrying()) and f.Magnitude > 7 and steer(pos, dir)
-        if turn then h:MoveTo(pos + turn*8) else h:MoveTo(goal) end
+        if turn then h:MoveTo(pos + turn*10) else h:MoveTo(goal) end
 
         mark = mark or pos
         if os.clock() - markT >= 0.7 then
             local moved = flat(mark, pos).Magnitude
             if moved < 2 then
                 stage = stage + 1
+                stucks = stucks + 1
+                if stucks >= 8 then break end
                 local sg = stage % 2 == 1 and 1 or -1
                 local angle = stage <= 2 and 90 or 145
                 if stage >= 3 then h.Jump = true end
@@ -387,7 +403,12 @@ local function travel(target, keep, reach)
             end
         end
     end
-    return navigate(target, 120, keep, reach)
+    local ok = navigate(target, 120, keep, reach)
+    if not ok and (not keep or keep()) and not selfCarrying() then
+        say("Mentok, pindah pakai tombol Farm", 8)
+        if pressFarm() then task.wait(2); ok = navigate(target, 60, keep, reach) end
+    end
+    return ok
 end
 
 -- ============ PROMPT ============
@@ -504,16 +525,16 @@ end
 
 -- tunggu buah milik pohon target muncul, lalu ambil yang paling bagus di sekitar
 local function collectBest(center, keep, want)
-    local deadline = os.clock() + 10
+    local deadline, first = os.clock() + 6, nil
     while keep() and os.clock() < deadline do
         local list, found = scanFruits(center, OPT.collectRadius), false
         for _,f in ipairs(list) do
             if not want or same(f.v, want) then found = true break end
         end
         if found then break end
-        task.wait(0.25)
+        if #list > 0 then deadline = math.min(deadline, (first or os.clock()) + 1); first = first or os.clock() end
+        task.wait(0.1)
     end
-    task.wait(0.5)
     local any = false
     for _=1,4 do
         if selfCarrying() then return true, true end
@@ -803,7 +824,9 @@ local function chooseTree(a, b, keep)
     farmState = "SURVEI"
     local unknown = survey(zs, ze, keep)
     if not keep() then return nil end
-    if unknown and (visits[unknown] or 0) < os.clock() then
+    local top = ranked(zs, ze)[1]
+    if unknown and (visits[unknown] or 0) < os.clock()
+       and (not top or (top.v.mut == "Normal" and unknown > top.z)) then
         farmState = "CEK_ZONA_"..unknown
         visits[unknown] = os.clock() + 120
         travel(zonePos(unknown), keep, 20)
@@ -1019,7 +1042,7 @@ end
 local gui = mk("ScreenGui", {Name="YantoHub", ResetOnSpawn=false, DisplayOrder=999}, parent)
 local main = mk("Frame", {AnchorPoint=Vector2.new(0.5,0.5), Position=UDim2.fromScale(0.5,0.5),
     Size=UDim2.fromOffset(300,400), BackgroundColor3=C.bg, BorderSizePixel=0, Active=true}, gui)
-local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v16",
+local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v18",
     Font=Enum.Font.GothamBold, TextSize=14, TextColor3=C.neon, TextXAlignment=Enum.TextXAlignment.Left}, main)
 local function smallBtn(props, par)
     props.BackgroundColor3 = props.BackgroundColor3 or C.panel
@@ -1243,4 +1266,4 @@ task.delay(3, function()
     if OPT.fps then fps(true) end
     for k,start in pairs(starters) do if OPT[k] then start() end end
 end)
-say("v16 siap. Cek zona & SET FINISH dulu", 10)
+say("v18 siap. Cek zona & SET FINISH dulu", 10)
