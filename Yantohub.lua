@@ -1,4 +1,4 @@
---[[ YANTO HUB v15
+--[[ YANTO HUB v16
   - Ambil buah dari WS.GroundFruits lewat prompt "Pick up"
   - Pilih buah: XP terbesar > mutasi > ukuran > jarak (termasuk buah di dekat kita)
   - Zona dibaca dari TreeZones, tunggul (pohon tanpa buah) dilewati
@@ -199,8 +199,9 @@ local function heldFruit(c)
     return nil
 end
 
-local carrying, hitOn, hitOff = false, 0, 0
+local carrying, hitOn, hitOff, ignoreUntil = false, 0, 0, 0
 local function carryTick()
+    if os.clock() < ignoreUntil then carrying, hitOn = false, 0 return end
     local c = parts()
     local raw = false
     if c then pcall(function() raw = armsRaised(c) or heldFruit(c) ~= nil end) end
@@ -238,6 +239,20 @@ local function ensureAutoSwing()
     for _,t in ipairs(b:GetDescendants()) do
         if t:IsA("TextLabel") and t.Text:lower():find("tap to start",1,true) then press(b) return end
     end
+end
+
+-- matikan Auto Swing & simpan kapak supaya jalannya normal
+local function calmHands()
+    local b = guiPath("AutoSwing","Holder","Button","Button")
+    if b then
+        for _,t in ipairs(b:GetDescendants()) do
+            if t:IsA("TextLabel") and t.Text:lower():find("tap to stop",1,true) then press(b) break end
+        end
+    end
+    local c = LP.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    local tool = c and c:FindFirstChildOfClass("Tool")
+    if h and tool and has(tool.Name, {"axe","hatchet","kapak"}) then h:UnequipTools() end
 end
 
 -- ============ NAVIGASI (tidak pernah berhenti menunggu) ============
@@ -361,6 +376,7 @@ end
 local function travel(target, keep, reach)
     local _,_,r = parts()
     if not r or not target then return false end
+    calmHands()
     if #ROUTE >= 3 then
         local i, di = nearestIndex(r.Position)
         local j, dj = nearestIndex(target)
@@ -464,6 +480,8 @@ end
 local function pickUp(f, keep)
     local offsets = {Vector3.new(0,0,0), Vector3.new(3,0,0), Vector3.new(-3,0,3)}
     lastFruit = label(f.v)
+    ignoreUntil = 0
+    calmHands()
     for try=1,3 do
         if not keep() or f.model.Parent == nil then return selfCarrying() end
         local cf = cfOf(f.model)
@@ -580,22 +598,26 @@ end
 local function survey(zs, ze, keep)
     local map = zoneMap()
     for z = zs, ze do readZone(z, map[z]) end
-    local unknown = nil
+    local stale, waiting = {}, 0
     for z = ze, zs, -1 do
-        if not keep() then return nil end
-        local c = catalog[z]
-        if map[z] and (not c or os.clock() - c.t > 25) then
-            local pos = zonePos(z)
-            if pos then
-                pcall(function() LP:RequestStreamAroundAsync(pos, 3) end)
-                task.wait(0.2)
+        local c, pos = catalog[z], zonePos(z)
+        if map[z] and pos and (not c or os.clock() - c.t > 60) then
+            stale[#stale+1] = z
+            waiting = waiting + 1
+            task.spawn(function()
+                pcall(function() LP:RequestStreamAroundAsync(pos, 1.5) end)
                 readZone(z, map[z])
-            end
-            c = catalog[z]
-            if (not c or os.clock() - c.t > MEMORY_SECS) and not unknown and pos then unknown = z end
+                waiting = waiting - 1
+            end)
         end
     end
-    return unknown
+    local limit = os.clock() + 2
+    while waiting > 0 and os.clock() < limit and keep() do task.wait(0.1) end
+    for _,z in ipairs(stale) do
+        local c = catalog[z]
+        if not c or os.clock() - c.t > MEMORY_SECS then return z end
+    end
+    return nil
 end
 
 local function ranked(zs, ze)
@@ -678,6 +700,7 @@ local function chopTree(tree, keep)
         progress()
         task.wait(rand(0.45, 0.8))
     end
+    calmHands()
     local ok = not grown(tree) or selfCarrying()
     if ok then FARM_POS = anchor; saveConfig() end
     return ok, anchor
@@ -693,22 +716,28 @@ local function deposit(keep)
         return false
     end
     farmState = "SETOR"
-    local offsets = {Vector3.new(0,0,0), Vector3.new(5,0,0), Vector3.new(-5,0,0), Vector3.new(0,0,5), Vector3.new(0,0,-5)}
-    for i=1,10 do
+    for i=1,8 do
         if not keep() then return false end
         local _,h,r = parts()
         if not r then return false end
         pcall(fireDepositPrompts, r.Position, 16)
         task.wait(0.5)
-        if not selfCarrying() then
-            progress(); lastDeposit, recoveries = os.clock(), 0
-            return true
+        -- buah bisa jadi Tool di tangan setelah disetor; sama seperti menekan kapak manual
+        if i >= 2 then h:UnequipTools(); task.wait(0.4) end
+        if not selfCarrying() then break end
+        if i == 3 or i == 6 then
+            h:MoveTo(FINISH_POS + Vector3.new(i == 3 and 5 or -5, 0, 0))
+            task.wait(0.7)
+            h:MoveTo(FINISH_POS)
+            task.wait(0.7)
         end
-        h:MoveTo(FINISH_POS + offsets[i % #offsets + 1])
-        task.wait(0.5)
     end
-    say("Masih bawa buah: Set Finish tepat di area setor")
-    return false
+    if selfCarrying() then
+        ignoreUntil, carrying = os.clock() + 30, false
+        say("Setor tidak terdeteksi, lanjut training", 8)
+    end
+    progress(); lastDeposit, recoveries = os.clock(), 0
+    return true
 end
 
 local function cycleRest(keep)
@@ -743,6 +772,30 @@ end
 local pending, lastGoFarm = nil, -99
 local visits = {}
 local targetText = "-"
+
+-- baca hitungan "New trees in m:ss"; kalau melompat naik berarti pohon baru
+task.spawn(function()
+    local timer, last = nil, nil
+    local function secs(l)
+        local m, sc = l.Text:match("New trees in%D*(%d+):(%d+)")
+        return m and (tonumber(m)*60 + tonumber(sc))
+    end
+    while alive do
+        if not timer or not timer.Parent then
+            local pg = LP:FindFirstChildOfClass("PlayerGui")
+            for _,d in ipairs(pg and pg:GetDescendants() or {}) do
+                if d:IsA("TextLabel") and secs(d) then timer = d break end
+            end
+        end
+        local now = timer and secs(timer)
+        if now and last and now > last + 5 then
+            catalog, visits, blacklist = {}, {}, {}
+            say("Pohon baru muncul, cek ulang zona")
+        end
+        last = now or last
+        task.wait(1)
+    end
+end)
 
 -- tentukan target: lengkapi dulu info zona, baru pilih yang terbaik
 local function chooseTree(a, b, keep)
@@ -966,7 +1019,7 @@ end
 local gui = mk("ScreenGui", {Name="YantoHub", ResetOnSpawn=false, DisplayOrder=999}, parent)
 local main = mk("Frame", {AnchorPoint=Vector2.new(0.5,0.5), Position=UDim2.fromScale(0.5,0.5),
     Size=UDim2.fromOffset(300,400), BackgroundColor3=C.bg, BorderSizePixel=0, Active=true}, gui)
-local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v15",
+local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v16",
     Font=Enum.Font.GothamBold, TextSize=14, TextColor3=C.neon, TextXAlignment=Enum.TextXAlignment.Left}, main)
 local function smallBtn(props, par)
     props.BackgroundColor3 = props.BackgroundColor3 or C.panel
@@ -1190,4 +1243,4 @@ task.delay(3, function()
     if OPT.fps then fps(true) end
     for k,start in pairs(starters) do if OPT[k] then start() end end
 end)
-say("v15 siap. Cek zona & SET FINISH dulu", 10)
+say("v16 siap. Cek zona & SET FINISH dulu", 10)
