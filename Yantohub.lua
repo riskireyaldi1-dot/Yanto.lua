@@ -1,4 +1,4 @@
---[[ YANTO HUB v14
+--[[ YANTO HUB v15
   - Ambil buah dari WS.GroundFruits lewat prompt "Pick up"
   - Pilih buah: XP terbesar > mutasi > ukuran > jarak (termasuk buah di dekat kita)
   - Zona dibaca dari TreeZones, tunggul (pohon tanpa buah) dilewati
@@ -30,11 +30,12 @@ local OPT = {
     antiAfk=true, autoHop=false, autoRejoin=true, fps=false,
     farmStart=2, farmEnd=4, chopStart=2, chopEnd=4, strictZone=true,
     cycleDelayMin=4, cycleDelayMax=9, carryDodge=true, dodgeRadius=15,
-    collectRadius=45, bodyRadius=3, rejoinStuck=false,
+    collectRadius=45, bodyRadius=3, mutationFirst=true, rejoinStuck=false,
     hopBelow=3, hopMin=6, hopMax=15,
 }
 local FINISH_POS, TRAIN_POS, FARM_POS = nil, nil, nil
 local ROUTE = {}
+local ZONE_POS = {}
 local farmState, currentTreeName, lastFruit, lastFruitCount, scanInfo = "IDLE", "-", "-", 0, ""
 local notice, noticeUntil = "", 0
 local function say(msg, secs) notice = msg; noticeUntil = os.clock() + (secs or 4); print("[YantoHub] "..msg) end
@@ -45,7 +46,8 @@ local function vec(t) if type(t)=="table" and t[3] then return Vector3.new(t[1],
 local function saveConfig()
     if type(writefile)~="function" then return false end
     return (pcall(function()
-        local d = {opt=OPT, place=game.PlaceId, route={}}
+        local d = {opt=OPT, place=game.PlaceId, route={}, zones={}}
+        for z,p in pairs(ZONE_POS) do d.zones[tostring(z)] = pack3(p) end
         if FINISH_POS then d.finish = pack3(FINISH_POS) end
         if TRAIN_POS then d.train = pack3(TRAIN_POS) end
         if FARM_POS then d.spot = pack3(FARM_POS) end
@@ -60,6 +62,7 @@ pcall(function()
     for k in pairs(OPT) do if d.opt[k]~=nil then OPT[k]=d.opt[k] end end
     if d.place == game.PlaceId then
         FINISH_POS, TRAIN_POS, FARM_POS = vec(d.finish), vec(d.train), vec(d.spot)
+        for z,p in pairs(d.zones or {}) do ZONE_POS[tonumber(z)] = vec(p) end
         for _,p in ipairs(d.route or {}) do ROUTE[#ROUTE+1] = vec(p) end
     end
 end)
@@ -102,71 +105,44 @@ local MUTATIONS = {"divine","nebula","astral","void","dark matter","rainbow","fr
 local UNIT = {[""]=0,k=1,m=2,b=3,t=4,qa=5,qd=5,qi=6,qn=6,sx=7,sp=8,oc=9,no=10,
     dc=11,ud=12,dd=13,td=14,qad=15,qid=16}
 
--- ============ NILAI BUAH (XP, MUTASI, UKURAN) ============
-local function xpFrom(text)
-    local t = tostring(text):gsub("<.->",""):gsub(",","")
-    local n, u = t:match("([%d%.]+)%s*(%a*)%s*[Xx][Pp]")
-    if not n or not UNIT[u:lower()] then return 0 end
-    return (tonumber(n) or 0) * 1000^UNIT[u:lower()]
-end
-
-local function mutScore(text)
-    local s = tostring(text):lower()
-    for i,w in ipairs(MUTATIONS) do
-        if s:find(w,1,true) then return #MUTATIONS - i + 1 end
-    end
-    return 0
-end
-
--- label XP kadang ada di PlayerGui dan cuma menempel (Adornee) ke buah
-local function billboards()
-    local list = {}
-    local pg = LP:FindFirstChildOfClass("PlayerGui")
-    if not pg then return list end
-    for _,d in ipairs(pg:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Adornee then list[#list+1] = d end
-    end
-    return list
-end
-
-local function fruitInfo(o, boards)
-    local xp, mut, vol = 0, mutScore(o.Name), 0
-    local function attrs(x)
-        for k,v in pairs(x:GetAttributes()) do
-            if type(v)=="string" then
-                mut = math.max(mut, mutScore(v)); xp = math.max(xp, xpFrom(v))
-            elseif type(v)=="number" and k:lower()=="xp" then xp = math.max(xp, v)
-            elseif v == true then mut = math.max(mut, mutScore(k)) end
-        end
-    end
-    local function read(x)
-        attrs(x)
-        if x:IsA("TextLabel") then
-            xp = math.max(xp, xpFrom(x.Text)); mut = math.max(mut, mutScore(x.Text))
-        elseif x:IsA("ProximityPrompt") then
-            xp = math.max(xp, xpFrom(x.ObjectText)); mut = math.max(mut, mutScore(x.ObjectText))
-        end
-    end
-    read(o)
-    for _,d in ipairs(o:GetDescendants()) do read(d) end
-    for _,b in ipairs(boards or {}) do
-        local a = b.Adornee
-        if a and (a == o or a:IsDescendantOf(o)) then
-            for _,d in ipairs(b:GetDescendants()) do read(d) end
-        end
-    end
-    if o:IsA("Model") then
-        local ok, sz = pcall(function() return o:GetExtentsSize() end)
-        if ok then vol = sz.X*sz.Y*sz.Z end
-    elseif o:IsA("BasePart") then vol = o.Size.X*o.Size.Y*o.Size.Z end
-    return xp, mut, vol
-end
-
+-- ============ NILAI BUAH (dari atribut game) ============
 local function short(n)
     local names = {"","K","M","B","T","Qa","Qi","Sx","Sp","Oc","No","Dc","Ud","Dd","Td","Qad","Qid"}
     local i = 1
     while n >= 1000 and i < #names do n = n/1000; i = i + 1 end
     return string.format("%.3g%s", n, names[i])
+end
+
+-- dipakai untuk HangingFruit (di pohon) maupun buah di tanah
+local function info(o)
+    local v = {fruit=o.Name, mut="Normal", xp=0, price=0, giant=0}
+    local function read(x)
+        local m, xp, pr = x:GetAttribute("Mutation"), x:GetAttribute("XP"), x:GetAttribute("Price")
+        local g, f = x:GetAttribute("Giant"), x:GetAttribute("Fruit")
+        if type(m) == "string" and m ~= "" and m ~= "Normal" then v.mut = m end
+        if tonumber(xp) then v.xp = math.max(v.xp, tonumber(xp)) end
+        if tonumber(pr) then v.price = math.max(v.price, tonumber(pr)) end
+        if tonumber(g) then v.giant = math.max(v.giant, tonumber(g)) elseif g == true then v.giant = 1 end
+        if type(f) == "string" then v.fruit = f end
+    end
+    read(o)
+    for _,d in ipairs(o:GetDescendants()) do read(d) end
+    if v.fruit == "HangingFruit" then v.fruit = "?" end
+    return v
+end
+
+local function better(a, b)
+    if OPT.mutationFirst then
+        local am, bm = a.mut ~= "Normal", b.mut ~= "Normal"
+        if am ~= bm then return am end
+    end
+    if a.xp ~= b.xp then return a.xp > b.xp end
+    if a.giant ~= b.giant then return a.giant > b.giant end
+    return a.price > b.price
+end
+local function same(a, b) return a.fruit == b.fruit and a.mut == b.mut and a.xp == b.xp end
+local function label(v)
+    return v.fruit..(v.mut ~= "Normal" and (" "..v.mut) or "")..(v.giant > 0 and " Giant" or "").." "..short(v.xp).."XP"
 end
 
 -- ============ DAFTAR ABAIKAN ============
@@ -264,181 +240,113 @@ local function ensureAutoSwing()
     end
 end
 
--- ============ NAVIGASI ============
+-- ============ NAVIGASI (tidak pernah berhenti menunggu) ============
 local WALK_ID = 0
 local lastProgress = os.clock()
 local function progress() lastProgress = os.clock() end
-
-local function clearAhead(from, dir, dist)
-    local origin = from + Vector3.new(0, 1, 0)
-    local params = rayParams()
-    local ok, hit = pcall(function()
-        return WS:Spherecast(origin, math.max(1.5, OPT.bodyRadius*0.6), dir*dist, params)
-    end)
-    if not ok then ok, hit = pcall(function() return WS:Raycast(origin, dir*dist, params) end) end
-    return (not ok) or hit == nil
-end
+local returning = false
 
 local function rotate(d, deg)
     local a = math.rad(deg)
     return Vector3.new(d.X*math.cos(a) - d.Z*math.sin(a), 0, d.X*math.sin(a) + d.Z*math.cos(a))
 end
 
-local function freeDir(from, dir, dist)
-    for _,deg in ipairs({0,35,-35,65,-65,95,-95,135,-135,180}) do
-        local d = rotate(dir, deg)
-        if clearAhead(from, d, dist) then
-            local floor = WS:Raycast(from + d*5 + Vector3.new(0,6,0), Vector3.new(0,-24,0), rayParams())
-            if floor then return d end
-        end
-    end
-    return nil
-end
-
-local returning = false
-local side, sideUntil = 1, 0
-local function avoidOn() return OPT.carryDodge and (returning or selfCarrying()) end
-
-local function halfWidth()
-    local c,_,r = parts()
-    if not c then return 3 end
-    local w = 2
-    for _,d in ipairs(c:GetDescendants()) do
-        if d:IsA("BasePart") then w = math.max(w, flat(r.Position, d.Position).Magnitude) end
-    end
-    return math.clamp(w, 2, 6)
-end
-
-local function safeDir(from, dir, len, half)
+local function blockedAhead(from, dir, len)
     for _,pl in ipairs(Players:GetPlayers()) do
         local pr = pl ~= LP and pl.Character and pl.Character:FindFirstChild("HumanoidRootPart")
         if pr then
             local to = flat(from, pr.Position)
             local d = to.Magnitude
-            if d > 0.1 and d < OPT.dodgeRadius and to.Unit.X*dir.X + to.Unit.Z*dir.Z > 0.5 then return false end
+            if d > 0.1 and d < math.min(OPT.dodgeRadius, 12) and to.Unit:Dot(dir) > 0.7 then return true end
         end
     end
     local params = rayParams()
     local right = Vector3.new(-dir.Z, 0, dir.X)
-    for _,off in ipairs({-half, 0, half}) do
-        for _,y in ipairs({-1.5, 1, 5}) do
+    for _,off in ipairs({-2.5, 0, 2.5}) do
+        for _,y in ipairs({0, 2.5}) do
             local hit = WS:Raycast(from + right*off + Vector3.new(0,y,0), dir*len, params)
-            if hit and hit.Normal.Y < 0.6 then return false end
-        end
-    end
-    return true
-end
-
-local function detour(from, goal, speed, half)
-    local f = flat(from, goal)
-    if f.Magnitude < 2 then return nil end
-    local dir = f.Unit
-    local len = math.min(math.clamp(speed*0.45, 8, 16), f.Magnitude)
-    if safeDir(from, dir, len, half) then return nil end
-    if os.clock() > sideUntil then side = 1 end
-    for _,deg in ipairs({30, 55, 80, 110}) do
-        for _,sg in ipairs({side, -side}) do
-            local d = rotate(dir, deg*sg)
-            if safeDir(from, d, 9, half)
-               and WS:Raycast(from + d*7 + Vector3.new(0,4,0), Vector3.new(0,-22,0), rayParams()) then
-                side, sideUntil = sg, os.clock() + 2
-                return d
-            end
+            if hit and hit.Normal.Y < 0.6 then return true end
         end
     end
     return false
 end
 
-local function computePath(from, to)
-    local tall = selfCarrying() and 10 or 6
-    local tries = { {avoidOn() and halfWidth() or OPT.bodyRadius, tall}, {3, 6}, {2, 5} }
-    for _,t in ipairs(tries) do
-        local path = PFS:CreatePath({AgentRadius=t[1], AgentHeight=t[2],
-            AgentCanJump=not selfCarrying(), AgentCanClimb=false, WaypointSpacing=6})
-        local ok = pcall(function() path:ComputeAsync(from, to) end)
-        if ok and path.Status == Enum.PathStatus.Success then return path:GetWaypoints() end
+-- arah belok kalau depan terhalang; kalau semua terhalang tetap lurus
+local function steer(from, dir)
+    if not blockedAhead(from, dir, 9) then return nil end
+    for _,deg in ipairs({35, -35, 65, -65, 90, -90}) do
+        local d = rotate(dir, deg)
+        if not blockedAhead(from, d, 8) then return d end
     end
     return nil
 end
 
-local function stepTo(pos, reach, maxTime, id, keep)
-    local t0 = os.clock()
-    local mark, markT = nil, t0
-    local half = avoidOn() and halfWidth() or 3
-    while os.clock() - t0 < maxTime do
-        if not alive or WALK_ID ~= id or (keep and not keep()) then return "stop" end
-        local _,h,r = parts()
-        if not h then return "stop" end
-        if flat(r.Position, pos).Magnitude <= math.max(reach, h.WalkSpeed*0.1) then return "ok" end
-        local d = nil
-        if avoidOn() then d = detour(r.Position, pos, h.WalkSpeed, half) end
-        if d then
-            farmState = "HINDARI"
-            h:MoveTo(r.Position + d*8)
-            task.wait(0.35)
-            return "replan"
-        elseif d == false then
-            h:MoveTo(r.Position)
-            task.wait(0.4)
-            return "stuck"
+local function computePath(from, to)
+    local tries = { {3, 8, not selfCarrying()}, {2, 5, true} }
+    for _,t in ipairs(tries) do
+        local path = PFS:CreatePath({AgentRadius=t[1], AgentHeight=t[2],
+            AgentCanJump=t[3], AgentCanClimb=false, WaypointSpacing=6})
+        local ok = pcall(function() path:ComputeAsync(from, to) end)
+        if ok and path.Status == Enum.PathStatus.Success then
+            local list = {}
+            for _,w in ipairs(path:GetWaypoints()) do list[#list+1] = w.Position end
+            return list
         end
-        h:MoveTo(pos)
-        mark = mark or r.Position
-        if os.clock() - markT >= 0.8 then
-            if flat(mark, r.Position).Magnitude < 1.5 then return "stuck" end
-            mark, markT = r.Position, os.clock()
-        end
-        task.wait(0.08)
     end
-    return "stuck"
+    return {to}
 end
 
 local function navigate(target, timeout, keep, reach)
     if not target then return false end
     reach = reach or 5
     WALK_ID = WALK_ID + 1
-    local id, t0, stuck = WALK_ID, os.clock(), 0
-    local function done() local _,_,r = parts(); return r ~= nil and flat(r.Position, target).Magnitude <= reach end
-    local function unstick()
-        stuck = stuck + 1
-        local _,h,r = parts()
-        if not h then return end
-        local f = flat(r.Position, target)
-        if f.Magnitude < 0.1 then return end
-        local d = freeDir(r.Position, rotate(f.Unit, stuck % 2 == 0 and 100 or -100), 6) or -f.Unit
-        if stuck >= 2 and not selfCarrying() then h.Jump = true end
-        h:MoveTo(r.Position + d*8)
-        task.wait(0.6)
-    end
+    local id, t0 = WALK_ID, os.clock()
+    local wps, idx, made = nil, 1, 0
+    local mark, markT, stage = nil, os.clock(), 0
     while alive and WALK_ID == id and os.clock() - t0 < (timeout or 40) do
         if keep and not keep() then return false end
-        if done() then return true end
         local _,h,r = parts()
         if not h then return false end
-        local wps = computePath(r.Position, target)
-        if wps then
-            for i = 2, #wps do
-                local _,h2 = parts()
-                if not h2 then return false end
-                if wps[i].Action == Enum.PathWaypointAction.Jump and not selfCarrying() then h2.Jump = true end
-                local res = stepTo(wps[i].Position, 3.5, 3, id, keep)
-                if res == "stop" then return false end
-                if res == "stuck" then unstick(); break end
-                if res == "replan" then break end
-                if done() then return true end
-            end
-        else
-            local f = flat(r.Position, target)
-            local d = f.Magnitude > 0.1 and freeDir(r.Position, f.Unit, 8)
-            if d then
-                if stepTo(r.Position + d*8, 3, 1.5, id, keep) == "stuck" then unstick() end
-            else
-                unstick()
-            end
+        local pos = r.Position
+        if flat(pos, target).Magnitude <= reach then return true end
+        if not wps or idx > #wps or (os.clock() - made > 3 and flat(pos, wps[idx]).Magnitude > 25) then
+            wps, idx, made = computePath(pos, target), 1, os.clock()
+            mark, markT = pos, os.clock()
         end
-        task.wait()
+        -- lewati titik yang sudah dekat / sudah terlewat karena tergeser
+        while idx < #wps and (flat(pos, wps[idx]).Magnitude <= 4
+              or flat(pos, wps[idx+1]).Magnitude < flat(wps[idx], wps[idx+1]).Magnitude) do
+            idx = idx + 1
+        end
+        local goal = wps[idx]
+        local f = flat(pos, goal)
+        if idx == #wps and f.Magnitude <= math.max(reach, 2) then goal = target; f = flat(pos, goal) end
+        local dir = f.Magnitude > 0.1 and f.Unit or Vector3.new(1,0,0)
+        local turn = OPT.carryDodge and (returning or selfCarrying()) and f.Magnitude > 7 and steer(pos, dir)
+        if turn then h:MoveTo(pos + turn*8) else h:MoveTo(goal) end
+
+        mark = mark or pos
+        if os.clock() - markT >= 0.7 then
+            local moved = flat(mark, pos).Magnitude
+            if moved < 2 then
+                stage = stage + 1
+                local sg = stage % 2 == 1 and 1 or -1
+                local angle = stage <= 2 and 90 or 145
+                if stage >= 3 then h.Jump = true end
+                h:MoveTo(pos + rotate(dir, angle*sg)*10)
+                task.wait(stage <= 2 and 0.5 or 0.8)
+                wps = nil -- hitung ulang dari posisi baru
+                if stage >= 6 then stage = 0 end
+            elseif moved > 5 then
+                stage = 0
+            end
+            local _,_,r2 = parts()
+            mark, markT = r2 and r2.Position, os.clock()
+        end
+        task.wait(0.1)
     end
-    return done()
+    local _,_,r = parts()
+    return r ~= nil and flat(r.Position, target).Magnitude <= reach
 end
 
 local function nearestIndex(pos)
@@ -457,17 +365,13 @@ local function travel(target, keep, reach)
         local i, di = nearestIndex(r.Position)
         local j, dj = nearestIndex(target)
         if di < 60 and dj < 80 and math.abs(i-j) >= 2 then
-            farmState = "IKUT_RUTE"
-            navigate(ROUTE[i], 25, keep, 5)
-            local id = WALK_ID
             for k = i, j, (j > i and 1 or -1) do
-                local res = stepTo(ROUTE[k], 4.5, 4, id, keep)
-                if res == "stop" then return false end
-                if res == "stuck" or res == "replan" then navigate(ROUTE[k], 12, keep, 5); id = WALK_ID end
+                if keep and not keep() then return false end
+                navigate(ROUTE[k], 8, keep, 6)
             end
         end
     end
-    return navigate(target, 60, keep, reach)
+    return navigate(target, 120, keep, reach)
 end
 
 -- ============ PROMPT ============
@@ -534,18 +438,15 @@ local function scanFruits(center, radius)
     local out = {}
     local gf = WS:FindFirstChild("GroundFruits")
     if not gf then return out end
-    local boards = billboards()
     for _,o in ipairs(gf:GetChildren()) do
         local cf = cfOf(o)
         if cf and (badDrop[o] or 0) < os.clock() and (cf.Position - center).Magnitude <= radius then
-            local xp, mut, vol = fruitInfo(o, boards)
-            out[#out+1] = {model=o, pos=cf.Position, xp=xp, mut=mut, vol=vol, dist=(cf.Position-center).Magnitude}
+            out[#out+1] = {model=o, pos=cf.Position, v=info(o), dist=(cf.Position-center).Magnitude}
         end
     end
     table.sort(out, function(a,b)
-        if a.xp ~= b.xp then return a.xp > b.xp end
-        if a.mut ~= b.mut then return a.mut > b.mut end
-        if a.vol ~= b.vol then return a.vol > b.vol end
+        if better(a.v, b.v) then return true end
+        if better(b.v, a.v) then return false end
         return a.dist < b.dist
     end)
     return out
@@ -562,7 +463,7 @@ end
 
 local function pickUp(f, keep)
     local offsets = {Vector3.new(0,0,0), Vector3.new(3,0,0), Vector3.new(-3,0,3)}
-    lastFruit = f.model.Name.." "..(f.xp > 0 and (short(f.xp).." XP") or "XP ?")
+    lastFruit = label(f.v)
     for try=1,3 do
         if not keep() or f.model.Parent == nil then return selfCarrying() end
         local cf = cfOf(f.model)
@@ -583,26 +484,41 @@ local function pickUp(f, keep)
     return false
 end
 
--- ambil yang paling bagus di sekitar titik; hasil: berhasil, ada buah
-local function collectBest(center, keep)
-    local deadline = os.clock() + 8
-    while keep() and os.clock() < deadline and #scanFruits(center, OPT.collectRadius) == 0 do task.wait(0.25) end
-    task.wait(0.8) -- tunggu semua buah jatuh
+-- tunggu buah milik pohon target muncul, lalu ambil yang paling bagus di sekitar
+local function collectBest(center, keep, want)
+    local deadline = os.clock() + 10
+    while keep() and os.clock() < deadline do
+        local list, found = scanFruits(center, OPT.collectRadius), false
+        for _,f in ipairs(list) do
+            if not want or same(f.v, want) then found = true break end
+        end
+        if found then break end
+        task.wait(0.25)
+    end
+    task.wait(0.5)
     local any = false
     for _=1,4 do
         if selfCarrying() then return true, true end
         if not keep() then break end
         local list = scanFruits(center, OPT.collectRadius)
         lastFruitCount = #list
-        if not list[1] then break end
+        local choice = list[1]
+        if not choice then break end
+        -- nilai sama: utamakan buah dari pohon yang baru ditebang
+        for _,f in ipairs(list) do
+            if want and same(f.v, want) and not better(choice.v, f.v) then choice = f break end
+        end
         any = true
-        farmState = "AMBIL:"..list[1].model.Name
-        if pickUp(list[1], keep) then return true, true end
+        farmState = "AMBIL"
+        if pickUp(choice, keep) then return true, true end
     end
     return selfCarrying(), any
 end
 
 -- ============ ZONA & POHON ============
+local catalog, blacklist = {}, {}
+local MEMORY_SECS = 180
+
 local function zoneMap()
     local map = {}
     local root = WS:FindFirstChild("TreeZones", true)
@@ -615,64 +531,87 @@ local function zoneMap()
 end
 
 local function grown(tree)
-    if not tree.Parent or tree:GetAttribute("Chopped") == true or tree:GetAttribute("Destroyed") == true
-       or tree:GetAttribute("Health") == 0 then return false end
+    if not tree or not tree.Parent then return false end
     local hf = tree:FindFirstChild("HangingFruit")
-    if hf then return #hf:GetChildren() > 0 end
-    return #tree:GetChildren() > 3 -- tunggul cuma punya 1 bagian
+    return hf ~= nil and (hf:GetAttribute("XP") ~= nil or #hf:GetChildren() > 0)
 end
 
-local function treeValue(tree, myPos, boards)
-    local xp, mut, vol = 0, mutScore(tree.Name), 0
-    for _,v in pairs(tree:GetAttributes()) do
-        if type(v) == "string" then mut = math.max(mut, mutScore(v)) end
-    end
-    local hf = tree:FindFirstChild("HangingFruit")
-    if hf then
-        local hx, hm = fruitInfo(hf, boards)
-        xp, mut = math.max(xp, hx), math.max(mut, hm)
-        for _,f in ipairs(hf:GetChildren()) do
-            local fx, fm, fv = fruitInfo(f, boards)
-            xp, mut, vol = math.max(xp, fx), math.max(mut, fm), vol + fv
-        end
-    end
-    local cf = cfOf(tree)
-    return {xp, mut, vol, cf and -(cf.Position - myPos).Magnitude or -math.huge}
-end
-
-local function better(a, b)
-    for i=1,4 do if a[i] ~= b[i] then return a[i] > b[i] end end
-    return false
-end
-
-local blacklist = {}
-local treeFails = {}
-local function bestTree(zs, ze)
-    local _,_,r = parts()
-    if not r then return nil end
-    if zs > ze then zs, ze = ze, zs end
-    if not OPT.strictZone then zs, ze = 1, 28 end
-    local map, boards = zoneMap(), billboards()
-    local best, bv, zones, total, blocked = nil, nil, 0, 0, 0
-    for z=zs,ze do
-        local folder = map[z] and map[z]:FindFirstChild("Trees")
-        if folder then
-            zones = zones + 1
-            for _,tree in ipairs(folder:GetChildren()) do
-                if grown(tree) then
-                    total = total + 1
-                    if (blacklist[tree] or 0) > os.clock() then blocked = blocked + 1
-                    else
-                        local v = treeValue(tree, r.Position, boards)
-                        if not bv or better(v, bv) then best, bv = tree, v end
-                    end
-                end
+-- baca pohon satu zona; false kalau zonanya belum dimuat game
+local function readZone(z, zone)
+    local folder = zone and zone:FindFirstChild("Trees")
+    if not folder then return false end
+    local list, sum, n = {}, Vector3.new(), 0
+    for _,tree in ipairs(folder:GetChildren()) do
+        local cf = tree:FindFirstChildWhichIsA("BasePart", true) and cfOf(tree)
+        if cf then
+            sum, n = sum + cf.Position, n + 1
+            if grown(tree) then
+                list[#list+1] = {tree=tree, pos=cf.Position, v=info(tree.HangingFruit), z=z}
             end
         end
     end
-    scanInfo = "zona:"..zones.." pohon:"..total.." blokir:"..blocked
-    if not best and blocked > 0 then blacklist = {} end
-    return best
+    if n == 0 then return false end
+    ZONE_POS[z] = sum / n
+    catalog[z] = {t=os.clock(), list=list}
+    return true
+end
+
+-- zona berjajar, jadi posisi zona yang belum dimuat bisa diperkirakan
+local function zonePos(z)
+    if ZONE_POS[z] then return ZONE_POS[z] end
+    local lo, hi
+    for k in pairs(ZONE_POS) do
+        if not lo or k < lo then lo = k end
+        if not hi or k > hi then hi = k end
+    end
+    if not lo or lo == hi then return nil end
+    local step = (ZONE_POS[hi] - ZONE_POS[lo]) / (hi - lo)
+    local base = z > hi and hi or lo
+    return ZONE_POS[base] + step * (z - base)
+end
+
+local function zoneRange(a, b)
+    if not OPT.strictZone then return 1, 28 end
+    if a > b then a, b = b, a end
+    return a, b
+end
+
+-- periksa semua zona di rentang; hasil: zona tertinggi yang belum diketahui
+local function survey(zs, ze, keep)
+    local map = zoneMap()
+    for z = zs, ze do readZone(z, map[z]) end
+    local unknown = nil
+    for z = ze, zs, -1 do
+        if not keep() then return nil end
+        local c = catalog[z]
+        if map[z] and (not c or os.clock() - c.t > 25) then
+            local pos = zonePos(z)
+            if pos then
+                pcall(function() LP:RequestStreamAroundAsync(pos, 3) end)
+                task.wait(0.2)
+                readZone(z, map[z])
+            end
+            c = catalog[z]
+            if (not c or os.clock() - c.t > MEMORY_SECS) and not unknown and pos then unknown = z end
+        end
+    end
+    return unknown
+end
+
+local function ranked(zs, ze)
+    local out, zones = {}, 0
+    for z = zs, ze do
+        local c = catalog[z]
+        if c and os.clock() - c.t <= MEMORY_SECS then
+            zones = zones + 1
+            for _,e in ipairs(c.list) do
+                if (blacklist[e.tree] or 0) < os.clock() then out[#out+1] = e end
+            end
+        end
+    end
+    table.sort(out, function(a,b) return better(a.v, b.v) end)
+    scanInfo = "zona terbaca:"..zones.."/"..(ze-zs+1).." pohon:"..#out
+    return out
 end
 
 -- ============ KAPAK & TEBANG ============
@@ -731,7 +670,7 @@ local function chopTree(tree, keep)
     end
     ensureAutoSwing()
     local t0 = os.clock()
-    while keep() and os.clock() - t0 < 20 and grown(tree) and not selfCarrying() do
+    while keep() and os.clock() - t0 < 45 and grown(tree) and not selfCarrying() do
         local _,_,rr = parts()
         if not rr then break end
         if flat(rr.Position, anchor).Magnitude > 13 then navigate(pts[1], 8, keep, 5) end
@@ -801,30 +740,44 @@ local function startLoop(key, body)
     end)
 end
 
-local pending, lastGoFarm, zoneIdx = nil, -99, 0
-local function goFarm(keep)
-    local zs, ze = OPT.farmStart, OPT.farmEnd
-    if zs > ze then zs, ze = ze, zs end
-    local map, list = zoneMap(), {}
-    for z=zs,ze do
-        local zone = map[z]
-        if zone then
-            local spots = zone:FindFirstChild("TreeSpots")
-            local cf = (spots and cfOf(spots:GetChildren()[1])) or cfOf(zone)
-            if cf then list[#list+1] = cf.Position end
+local pending, lastGoFarm = nil, -99
+local visits = {}
+local targetText = "-"
+
+-- tentukan target: lengkapi dulu info zona, baru pilih yang terbaik
+local function chooseTree(a, b, keep)
+    local zs, ze = zoneRange(a, b)
+    farmState = "SURVEI"
+    local unknown = survey(zs, ze, keep)
+    if not keep() then return nil end
+    if unknown and (visits[unknown] or 0) < os.clock() then
+        farmState = "CEK_ZONA_"..unknown
+        visits[unknown] = os.clock() + 120
+        travel(zonePos(unknown), keep, 20)
+        survey(zs, ze, keep)
+        return nil
+    end
+    local best = ranked(zs, ze)[1]
+    if not best then
+        local _,_,r = parts()
+        if r and os.clock() - lastGoFarm > 20 and not selfCarrying() then
+            lastGoFarm = os.clock()
+            if pressFarm() then task.wait(2) end
         end
+        return nil
     end
-    local target = FARM_POS
-    if #list > 0 then zoneIdx = zoneIdx % #list + 1; target = list[zoneIdx] end
+    targetText = "Z"..best.z.." "..label(best.v)
+    -- datangi dulu, lalu pastikan pohonnya masih sama
     local _,_,r = parts()
-    if not r then return end
-    if os.clock() - lastGoFarm > 20 and (not target or flat(r.Position, target).Magnitude > 60) then
-        lastGoFarm = os.clock()
-        if pressFarm() then task.wait(2) end
+    if r and flat(r.Position, best.pos).Magnitude > 50 then
+        farmState = "KE_TARGET"
+        if not travel(best.pos, keep, 25) then return nil end
     end
-    if not target then say("Zona belum termuat, SET FARM di zona tujuan") return end
-    pcall(function() LP:RequestStreamAroundAsync(target) end)
-    travel(target, keep, 10)
+    readZone(best.z, zoneMap()[best.z])
+    for _,e in ipairs(catalog[best.z] and catalog[best.z].list or {}) do
+        if flat(e.pos, best.pos).Magnitude < 4 and same(e.v, best.v) then return e end
+    end
+    return nil -- sudah ditebang orang / berganti, pilih ulang
 end
 
 local function bringHome(keep)
@@ -839,45 +792,38 @@ end
 local function farmStep(keep)
     local _,_,r = parts()
     if not r then task.wait(1) return end
-    if selfCarrying() then bringHome(keep) task.wait(1) return end
+    if selfCarrying() then bringHome(keep) task.wait(0.5) return end
     if pending then
         pending.tries = pending.tries + 1
-        local got, any = collectBest(pending.pos, keep)
+        local got, any = collectBest(pending.pos, keep, pending.want)
         if got then bringHome(keep) elseif not any or pending.tries >= 2 then pending = nil end
         return
     end
-    farmState = "SCAN"
-    local tree = bestTree(OPT.farmStart, OPT.farmEnd)
-    if not tree then
-        if scanFruits(r.Position, OPT.collectRadius)[1] then
-            if collectBest(r.Position, keep) then bringHome(keep) return end
-        end
-        farmState = "CARI_POHON"
-        goFarm(keep)
-        task.wait(rand(2,4))
-        return
-    end
-    currentTreeName, farmState = tree.Name, "TEBANG"
-    local chopped, anchor = chopTree(tree, keep)
+    local e = chooseTree(OPT.farmStart, OPT.farmEnd, keep)
+    if not e then task.wait(0.5) return end
+    currentTreeName, farmState = e.tree.Name, "TEBANG"
+    local chopped, anchor = chopTree(e.tree, keep)
     if not keep() or not parts() then return end
     if not chopped then
-        treeFails[tree] = (treeFails[tree] or 0) + 1
-        if treeFails[tree] >= 2 then blacklist[tree] = os.clock() + 60; treeFails[tree] = 0 end
+        blacklist[e.tree] = os.clock() + 60
         return
     end
+    catalog[e.z] = nil
+    readZone(e.z, zoneMap()[e.z])
     farmState = "TUNGGU_BUAH"
-    local got, any = collectBest(anchor, keep)
+    local got, any = collectBest(anchor, keep, e.v)
     if got then bringHome(keep)
-    elseif any then pending = {pos=anchor, tries=0}
+    elseif any then pending = {pos=anchor, want=e.v, tries=0}
     else say("Pohon habis ditebang tapi buah tidak terlihat") end
 end
 
 local function chopStep(keep)
     if OPT.autoFarm then task.wait(1) return end
-    local tree = bestTree(OPT.chopStart, OPT.chopEnd)
-    if not tree then farmState = "TUNGGU_POHON"; task.wait(3) return end
-    currentTreeName, farmState = tree.Name, "TEBANG"
-    chopTree(tree, keep)
+    local e = chooseTree(OPT.chopStart, OPT.chopEnd, keep)
+    if not e then task.wait(1) return end
+    currentTreeName, farmState = e.tree.Name, "TEBANG"
+    if not chopTree(e.tree, keep) then blacklist[e.tree] = os.clock() + 60 end
+    catalog[e.z] = nil
     task.wait(rand(0.5, 1))
 end
 
@@ -974,12 +920,12 @@ local starters = {
 local function recover()
     recoveries = recoveries + 1
     WALK_ID = WALK_ID + 1
-    pending, carrying, hitOn, hitOff = nil, false, 0, 0
+    pending = nil
     returning = false
-    blacklist, badDrop, treeFails = {}, {}, {}
+    blacklist, badDrop, catalog, visits = {}, {}, {}, {}
     progress()
     say("Macet terdeteksi, ulang dari awal ("..recoveries..")")
-    if recoveries >= 2 then lastGoFarm = os.clock(); pressFarm() end
+    if recoveries >= 2 and not selfCarrying() then lastGoFarm = os.clock(); pressFarm() end
     starters.autoFarm()
 end
 task.spawn(function()
@@ -1020,7 +966,7 @@ end
 local gui = mk("ScreenGui", {Name="YantoHub", ResetOnSpawn=false, DisplayOrder=999}, parent)
 local main = mk("Frame", {AnchorPoint=Vector2.new(0.5,0.5), Position=UDim2.fromScale(0.5,0.5),
     Size=UDim2.fromOffset(300,400), BackgroundColor3=C.bg, BorderSizePixel=0, Active=true}, gui)
-local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v14",
+local header = mk("TextLabel", {Size=UDim2.new(1,-40,0,32), BackgroundTransparency=1, Text="  YantoHub v15",
     Font=Enum.Font.GothamBold, TextSize=14, TextColor3=C.neon, TextXAlignment=Enum.TextXAlignment.Left}, main)
 local function smallBtn(props, par)
     props.BackgroundColor3 = props.BackgroundColor3 or C.panel
@@ -1043,14 +989,14 @@ do
     end))
     track(UIS.InputEnded:Connect(function(i) if isPress(i) then drag = nil end end))
 end
-local status = mk("TextLabel", {Position=UDim2.new(0,8,0,34), Size=UDim2.new(1,-16,0,70),
+local status = mk("TextLabel", {Position=UDim2.new(0,8,0,34), Size=UDim2.new(1,-16,0,84),
     BackgroundColor3=C.panel, Font=Enum.Font.Code, TextSize=10, TextColor3=C.text, TextWrapped=true,
     Text="", TextXAlignment=Enum.TextXAlignment.Left}, main)
 
 local pages = {}
 for i,n in ipairs({"Farm","Set","Misc"}) do
-    local tab = smallBtn({Position=UDim2.new(0,8+(i-1)*96,0,108), Size=UDim2.fromOffset(92,26), Text=n}, main)
-    local page = mk("ScrollingFrame", {Position=UDim2.new(0,8,0,140), Size=UDim2.new(1,-16,1,-146),
+    local tab = smallBtn({Position=UDim2.new(0,8+(i-1)*96,0,122), Size=UDim2.fromOffset(92,26), Text=n}, main)
+    local page = mk("ScrollingFrame", {Position=UDim2.new(0,8,0,154), Size=UDim2.new(1,-16,1,-160),
         BackgroundTransparency=1, BorderSizePixel=0, ScrollBarThickness=3, CanvasSize=UDim2.new(),
         AutomaticCanvasSize=Enum.AutomaticSize.Y, Visible=(i==1)}, main)
     mk("UIListLayout", {Padding=UDim.new(0,5), SortOrder=Enum.SortOrder.LayoutOrder}, page)
@@ -1101,6 +1047,7 @@ addToggle("Farm", "Auto Farm", "autoFarm")
 addStepper("Farm", "Farm dari zona", "farmStart", 1, 28)
 addStepper("Farm", "Farm sampai zona", "farmEnd", 1, 28)
 addToggle("Farm", "Strict Zona", "strictZone")
+addToggle("Farm", "Mutasi didahulukan", "mutationFirst")
 addToggle("Farm", "Hindari benda & orang (saat carry)", "carryDodge")
 addStepper("Farm", "Dodge radius", "dodgeRadius", 5, 30, 5)
 addStepper("Farm", "Collect radius", "collectRadius", 10, 60, 5)
@@ -1152,7 +1099,7 @@ addButton("Misc", "SALIN DATA BUAH (untuk diagnosa)", function()
     add("INFO "..scanInfo)
     add("-- BUAH DI TANAH")
     for i,f in ipairs(scanFruits(r.Position, 80)) do
-        add(i..". "..f.model.Name.." xp="..short(f.xp).." mut="..f.mut.." vol="..math.floor(f.vol))
+        add(i..". "..label(f.v))
         if i <= 2 then describe(f.model, add, 1) end
     end
     add("-- PROMPT DEKAT")
@@ -1160,12 +1107,12 @@ addButton("Misc", "SALIN DATA BUAH (untuk diagnosa)", function()
         local at = p:IsDescendantOf(WS) and promptPos(p)
         if at and (at - r.Position).Magnitude < 30 then add(p:GetFullName().." | "..p.ActionText) end
     end
-    add("-- LABEL XP")
-    for _,b in ipairs(billboards()) do add(b:GetFullName().." -> "..b.Adornee:GetFullName()) end
-    add("-- POHON")
-    local tree = bestTree(OPT.farmStart, OPT.farmEnd)
-    local hf = tree and tree:FindFirstChild("HangingFruit")
-    if hf then describe(hf, add, 0) end
+    add("-- TARGET TERATAS")
+    local zs, ze = zoneRange(OPT.farmStart, OPT.farmEnd)
+    for i,e in ipairs(ranked(zs, ze)) do
+        if i > 10 then break end
+        add(i..". Z"..e.z.." "..label(e.v))
+    end
     local text = table.concat(out, "\n")
     local saved = writefile and pcall(writefile, "YantoHub_scan.txt", text)
     local copied = setclipboard and pcall(setclipboard, text)
@@ -1230,7 +1177,7 @@ env.__YantoHubCleanup = cleanup
 
 task.spawn(function()
     while alive do
-        status.Text = string.format(" State: %s\n %s\n Pohon: %s | Carry: %s | Buah: %d\n Ambil: %s\n Finish: %s | Train: %s | Rute: %d\n %s",
+        status.Text = string.format(" State: %s\n %s\n Target: "..targetText.."\n Pohon: %s | Carry: %s | Buah: %d\n Ambil: %s\n Finish: %s | Train: %s | Rute: %d\n %s",
             farmState, scanInfo, currentTreeName, selfCarrying() and "YA" or "TIDAK", lastFruitCount, lastFruit,
             FINISH_POS and "SET" or "BELUM", TRAIN_POS and "SET" or "BELUM", #ROUTE,
             os.clock() < noticeUntil and notice or "")
@@ -1243,4 +1190,4 @@ task.delay(3, function()
     if OPT.fps then fps(true) end
     for k,start in pairs(starters) do if OPT[k] then start() end end
 end)
-say("v14 siap. Cek zona & SET FINISH dulu", 10)
+say("v15 siap. Cek zona & SET FINISH dulu", 10)
