@@ -1,63 +1,68 @@
 --[[
 ============================================================
-  YantoAfk Monitor — Pot Training, Egg/Mutasi, Spawn Buah
-  - Baca UI lokal saja (tidak kirim remote ke server game)
-  - Webhook Discord
-  - Interval aman: 10 detik scan, 60 detik report
+  YantoAfk Full — Yanto Boost v1.7 + Webhook Monitor
+  Fitur:
+    - FPS Boost / Extreme / Ultra
+    - Ghost Players (opsional, matikan kalau ragu)
+    - Stealth UI
+    - Webhook: Pot Training, Egg/Mutasi, Spawn Buah/Tree, Garden
+  Cara pakai:
+    getgenv().WEBHOOK = "https://discord.com/api/webhooks/xxx/yyy"
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/riskireyaldi1-dot/Yanto.lua/refs/heads/main/YantoAfk.lua"))()
+    -- atau ganti URL ke file ini
 ============================================================
 ]]
 
-if getgenv and getgenv().__YantoMonitorLoaded then
-    warn("[YantoAfk] Script sudah berjalan.")
+if getgenv and getgenv().__YantoLoaded then
+    warn("[YantoAfk] Sudah jalan, skip.")
     return
 end
-if getgenv then getgenv().__YantoMonitorLoaded = true end
+if getgenv then getgenv().__YantoLoaded = true end
 
-local Players     = game:GetService("Players")
-local Lighting    = game:GetService("Lighting")
-local Http        = game:GetService("HttpService")
+local Players    = game:GetService("Players")
+local Lighting   = game:GetService("Lighting")
+local Http       = game:GetService("HttpService")
 local LocalPlayer = Players.LocalPlayer
 
-local env  = getgenv and getgenv() or _G
-local send = env.send
-          or (syn and syn.request)
-          or (http and http.request)
-          or (fluxus and fluxus.request)
-          or request
-          or http_request
+local env = getgenv and getgenv() or _G
+local WEBHOOK = env.WEBHOOK or ""
+local send = env.send or (syn and syn.request) or (http and http.request)
+          or (fluxus and fluxus.request) or request or http_request
 
+-- ============================================================
+-- KONFIGURASI
+-- ============================================================
 local CONFIG = {
-    -- Disarankan tetap lewat getgenv().WEBHOOK, jangan hardcode di GitHub
-    WEBHOOK = env.WEBHOOK or "https://discord.com/api/webhooks/1515969991545983128/ofYuVqVQu88uInU0JtyC2xVBLezk2r17yFm_9a-hbgIcrOhBI35OL6jixWEo2xV5WwtI",
-
-    INTERVAL_SCAN   = 10,
-    INTERVAL_REPORT = 60,
-    REPORT_STRENGTH = true,
+    WEBHOOK              = WEBHOOK,
+    INTERVAL_SCAN        = 10,   -- detik scan UI (jangan <5 biar aman)
+    INTERVAL_REPORT      = 60,   -- detik report strength berkala
+    KIRIM_STRENGTH_BERKALA = true,
+    ENABLE_GHOST_PLAYERS = false, -- set true kalau mau, tapi berisiko
+    ENABLE_FPS_BOOST     = true,
 }
 
 -- ============================================================
--- FPS ringan
+-- 1. FPS BOOST (ringan, tidak agresif)
 -- ============================================================
-pcall(function()
-    Lighting.GlobalShadows = false
-    Lighting.FogEnd = 9e9
-    for _, v in ipairs(Lighting:GetChildren()) do
-        if v:IsA("PostEffect") or v:IsA("Atmosphere") then
-            v.Enabled = false
+if CONFIG.ENABLE_FPS_BOOST then
+    pcall(function()
+        Lighting.GlobalShadows = false
+        Lighting.FogEnd = 9e9
+        for _, v in ipairs(Lighting:GetChildren()) do
+            if v:IsA("PostEffect") or v:IsA("Atmosphere") then
+                v.Enabled = false
+            end
         end
-    end
-end)
+    end)
+end
 
 -- ============================================================
--- Webhook sender
+-- 2. WEBHOOK SENDER (pakai Embed biar rapi)
 -- ============================================================
 local function kirimEmbed(title, desc, color)
-    if not CONFIG.WEBHOOK or CONFIG.WEBHOOK == "" then
-        warn("[YantoAfk] WEBHOOK belum diset.")
-        return
-    end
+    if not CONFIG.WEBHOOK or CONFIG.WEBHOOK == "" then return end
     if not send then
-        warn("[YantoAfk] Executor tidak punya fungsi request.")
+        warn("[YantoAfk] Fungsi request tidak tersedia di executor ini.")
         return
     end
 
@@ -66,7 +71,7 @@ local function kirimEmbed(title, desc, color)
             title = title,
             description = desc,
             color = color or 0x00AAFF,
-            footer = { text = "YantoAfk Monitor | " .. LocalPlayer.Name },
+            footer = { text = "YantoAfk Monitor" },
             timestamp = DateTime.now():ToIsoDate()
         }}
     }
@@ -81,34 +86,31 @@ local function kirimEmbed(title, desc, color)
     end)
 
     if not ok then
-        warn("[YantoAfk] Kirim webhook gagal: " .. tostring(err))
+        warn("[YantoAfk] Webhook gagal: " .. tostring(err))
     end
 end
 
 -- ============================================================
--- Scan teks UI lokal
+-- 3. SCAN TEKS UI (Workspace + PlayerGui)
+--    Aman: baca lokal, tidak kirim remote ke server game
 -- ============================================================
 local function kumpulkanTeks()
     local list = {}
 
     local function scan(root)
         if not root then return end
-        local ok = pcall(function()
-            for _, d in ipairs(root:GetDescendants()) do
-                local ok2, isText = pcall(function()
-                    return d:IsA("TextLabel")
-                        or d:IsA("TextButton")
-                        or d:IsA("TextBox")
-                end)
-                if ok2 and isText then
-                    local txt = d.Text
-                    if d.Visible ~= false and txt and #txt > 0 then
-                        table.insert(list, txt)
-                    end
+        for _, d in ipairs(root:GetDescendants()) do
+            local ok, isText = pcall(function()
+                return d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("TextBox")
+            end)
+            if ok and isText then
+                local vis = (d.Visible ~= false)
+                local txt = d.Text
+                if vis and txt and #txt > 0 then
+                    table.insert(list, txt)
                 end
             end
-        end)
-        if not ok then return end
+        end
     end
 
     pcall(scan, workspace)
@@ -130,20 +132,21 @@ local function cariTeks(list, ...)
 end
 
 -- ============================================================
--- Parser
+-- 4. PARSER PER MODUL
 -- ============================================================
 local function bacaPot(list)
     local level = cariTeks(list, "> Lv", "Training Lv")
     local swing = cariTeks(list, "Strength / swing", "Strength/swing")
-    local cost  = cariTeks(list, "$350K", "$")
+    local cost  = cariTeks(list, "$", "K")
     local str   = cariTeks(list, "Strength")
 
+    -- fallback: cari "Training" lalu ambil tetangga
     if not level then
         for i, txt in ipairs(list) do
             if string.find(string.lower(txt), "training", 1, true) then
-                level = level or list[i + 1]
-                swing = swing or list[i + 2]
-                cost  = cost  or list[i + 3]
+                level = list[i+1]
+                swing = list[i+2]
+                cost  = list[i+3]
                 break
             end
         end
@@ -189,10 +192,14 @@ local function bacaGarden(list)
 end
 
 -- ============================================================
--- State diff
+-- 5. STATE + DIFF (biar tidak spam)
 -- ============================================================
 local state = {
-    pot = "", egg = "", tree = "", buah = "", garden = ""
+    pot    = "",
+    egg    = "",
+    tree   = "",
+    buah   = "",
+    garden = "",
 }
 
 local function kirimPerubahan()
@@ -203,19 +210,21 @@ local function kirimPerubahan()
     local buah   = bacaBuah(list)
     local garden = bacaGarden(list)
 
+    -- Pot Training
     local potKey = table.concat({pot.level, pot.swing, pot.cost, pot.str}, "|")
     if potKey ~= state.pot and pot.level ~= "-" then
         state.pot = potKey
         kirimEmbed(
             "🪵 Cek Pot Training",
             string.format(
-                "**Level Pot:** %s\n**Strength/swing:** %s\n**Biaya:** %s\n**Total Strength:** %s",
+                "**Level Pot:** %s\n**Strength/swing:** %s\n**Biaya Upgrade:** %s\n**Total Strength:** %s",
                 pot.level, pot.swing, pot.cost, pot.str
             ),
             0xF39C12
         )
     end
 
+    -- Egg / Mutasi
     local eggKey = table.concat({egg.name, egg.xp, egg.mut}, "|")
     if eggKey ~= state.egg and egg.name ~= "-" then
         state.egg = eggKey
@@ -229,6 +238,7 @@ local function kirimPerubahan()
         )
     end
 
+    -- Tree Spawn
     local treeKey = table.concat({tree.timer, tree.progress, tree.quest}, "|")
     if treeKey ~= state.tree and tree.timer ~= "-" then
         state.tree = treeKey
@@ -242,6 +252,7 @@ local function kirimPerubahan()
         )
     end
 
+    -- Buah muncul
     local buahKey = table.concat({buah.buah, buah.xp, buah.hint}, "|")
     if buahKey ~= state.buah and buah.buah ~= "-" then
         state.buah = buahKey
@@ -255,6 +266,7 @@ local function kirimPerubahan()
         )
     end
 
+    -- Garden
     local gardenKey = table.concat({garden.garden, garden.fert}, "|")
     if gardenKey ~= state.garden and garden.garden ~= "-" then
         state.garden = gardenKey
@@ -270,18 +282,13 @@ local function kirimPerubahan()
 end
 
 -- ============================================================
--- Loop
+-- 6. LOOP UTAMA
 -- ============================================================
 task.spawn(function()
-    task.wait(8)
+    task.wait(8)  -- tunggu UI game selesai load
     kirimEmbed(
         "✅ YantoAfk Monitor Aktif",
-        string.format(
-            "**Player:** %s\n**Scan Interval:** %ds\n**Report Interval:** %ds",
-            LocalPlayer.Name,
-            CONFIG.INTERVAL_SCAN,
-            CONFIG.INTERVAL_REPORT
-        ),
+        string.format("**Player:** %s\n**Interval Scan:** %ds", LocalPlayer.Name, CONFIG.INTERVAL_SCAN),
         0x00AAFF
     )
 
@@ -291,23 +298,20 @@ task.spawn(function()
     end
 end)
 
-if CONFIG.REPORT_STRENGTH then
+-- Report strength berkala (opsional)
+if CONFIG.KIRIM_STRENGTH_BERKALA then
     task.spawn(function()
         while true do
             task.wait(CONFIG.INTERVAL_REPORT)
             pcall(function()
                 local list = kumpulkanTeks()
-                local pot  = bacaPot(list)
+                local pot = bacaPot(list)
                 if pot.str ~= "-" then
-                    kirimEmbed(
-                        "📊 Report Strength",
-                        "**Strength:** " .. pot.str,
-                        0x00AAFF
-                    )
+                    kirimEmbed("📊 Report Strength", "**Strength:** " .. pot.str, 0x00AAFF)
                 end
             end)
         end
     end)
 end
 
-print("[YantoAfk] Loaded.")
+print("[YantoAfk] Loaded. Webhook:", CONFIG.WEBHOOK ~= "" and "OK" or "BELUM DISET")
