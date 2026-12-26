@@ -1,243 +1,141 @@
---[[ YANTO BOOST v1.4 LITE (multi-akun)
-     Langsung hemat maksimal saat dijalankan. Tanpa anti-AFK.
-     Perubahan grafik permanen sampai rejoin (biar irit RAM).
-]]
-
--- ========== SETTING ==========
-local CFG = {
-    FPS          = 10,     -- 5 / 10 / 15 / 30
-    LAYAR_MATI   = true,   -- matikan render 3D saat start
-    HAPUS_PLAYER = false,  -- true = sembunyikan player lain (akun samping)
-}
+--[[ YANTO BOOST v1.6: hemat CPU + webhook training. Tanpa anti-AFK.
+     URL webhook JANGAN ditulis di sini. Isi lewat getgenv().WEBHOOK ]]
+local FPS          = 8      -- farm macet? naikkan ke 10 atau 15
+local MENIT        = 5      -- jeda laporan webhook
+local SAPU         = true   -- bersihkan tekstur/suara SEKALI
+local HAPUS_PLAYER = false  -- true = sembunyikan player lain (hemat CPU)
 
 if not game:IsLoaded() then game.Loaded:Wait() end
+local RS      = game:GetService("RunService")
+local Http    = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local LP      = Players.LocalPlayer
+local env     = (getgenv and getgenv()) or _G
 
-local Players  = game:GetService("Players")
-local Lighting = game:GetService("Lighting")
-local WS       = game:GetService("Workspace")
-local RS       = game:GetService("RunService")
-local LP       = Players.LocalPlayer
-local env      = (getgenv and getgenv()) or _G
-
--- bersihkan versi sebelumnya (termasuk v1.3)
 if env.__YantoBoostCleanup then pcall(env.__YantoBoostCleanup) end
-
-local alive, conns = true, {}
-local function hook(signal, fn)
-    conns[#conns + 1] = signal:Connect(fn)
-end
-local function set(obj, prop, val)
-    pcall(function() obj[prop] = val end)
-end
-local function capFps(n)
-    if type(setfpscap) == "function" then pcall(setfpscap, n) end
-end
-
--- ========== PEMBERSIH ==========
-local EFEK = {
-    ParticleEmitter = true, Trail = true, Beam = true,
-    Fire = true, Smoke = true, Sparkles = true,
-}
-
-local function strip(d)
-    if EFEK[d.ClassName] then
-        d.Enabled = false
-    elseif d:IsA("Sound") then
-        d.Volume = 0
-        d.SoundId = ""
-    elseif d:IsA("Decal") then          -- termasuk Texture
-        d.Transparency = 1
-        d.Texture = ""
-    elseif d:IsA("SurfaceAppearance") or d:IsA("PostEffect")
-        or d:IsA("Atmosphere") or d:IsA("Sky") or d:IsA("Clouds") then
-        d:Destroy()
-    elseif d:IsA("SpecialMesh") then
-        d.TextureId = ""
-    elseif d:IsA("BasePart") and not d:IsA("Terrain") then
-        d.Material = Enum.Material.Plastic
-        d.Reflectance = 0
-        d.CastShadow = false
-        if d:IsA("MeshPart") then d.TextureID = "" end
-    end
-end
-
-local function clean(d) pcall(strip, d) end
-
-local function sweep(root)
-    local list = root:GetDescendants()
-    for i = 1, #list do
-        if not alive then return end
-        clean(list[i])
-        if i % 300 == 0 then task.wait() end   -- dicicil biar tidak freeze
-    end
-end
+local id = {}
+env.__YantoHook = id        -- mematikan loop webhook lama
+local conns = {}
+local function hook(sig, fn) conns[#conns + 1] = sig:Connect(fn) end
 
 -- ========== BOOST ==========
-set(Lighting, "GlobalShadows", false)
-set(Lighting, "FogEnd", 1e6)
-set(Lighting, "EnvironmentDiffuseScale", 0)
-set(Lighting, "EnvironmentSpecularScale", 0)
-
+if setfpscap then pcall(setfpscap, FPS) end
 pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
-pcall(function()
-    UserSettings():GetService("UserGameSettings").MasterVolume = 0
-end)
-pcall(function()
-    game:GetService("StarterGui"):SetCoreGuiEnabled(Enum.CoreGuiType.All, false)
-end)
+pcall(function() UserSettings():GetService("UserGameSettings").MasterVolume = 0 end)
+pcall(function() game:GetService("Lighting").GlobalShadows = false end)
 
-local terrain = WS:FindFirstChildOfClass("Terrain")
-if terrain then
-    set(terrain, "WaterWaveSize", 0)
-    set(terrain, "WaterWaveSpeed", 0)
-    set(terrain, "WaterReflectance", 0)
-    if sethiddenproperty then
-        pcall(sethiddenproperty, terrain, "Decoration", false)
-    end
-end
-
-hook(WS.DescendantAdded, clean)
-hook(Lighting.DescendantAdded, clean)
-task.spawn(function() sweep(Lighting); sweep(WS) end)
-
--- ========== HAPUS PLAYER LAIN ==========
-local function buang(char)
-    if not (alive and CFG.HAPUS_PLAYER) then return end
-    task.delay(0.5, function() pcall(function() char:Destroy() end) end)
-end
-local function pantau(plr)
-    if plr == LP then return end
-    hook(plr.CharacterAdded, buang)
-    if plr.Character then buang(plr.Character) end
-end
-hook(Players.PlayerAdded, pantau)
-for _, plr in ipairs(Players:GetPlayers()) do pantau(plr) end
-
--- ========== UI ==========
 local parent
 pcall(function() parent = gethui and gethui() end)
 parent = parent or LP:WaitForChild("PlayerGui")
 
 local gui = Instance.new("ScreenGui")
-gui.Name = "YantoBoostUI"
-gui.ResetOnSpawn = false
-gui.IgnoreGuiInset = true
-gui.DisplayOrder = 999999
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.Parent = parent
+gui.Name, gui.ResetOnSpawn, gui.Parent = "YantoLite", false, parent
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.fromOffset(90, 30)
+btn.Position = UDim2.new(0, 10, 0.3, 0)
+btn.BackgroundColor3 = Color3.fromRGB(16, 26, 38)
+btn.TextColor3 = Color3.fromRGB(57, 255, 136)
+btn.TextSize = 12
+btn.Parent = gui
 
-local BG, PANEL = Color3.fromRGB(8, 12, 18), Color3.fromRGB(18, 28, 40)
-local NEON, TEXT = Color3.fromRGB(57, 255, 136), Color3.fromRGB(230, 245, 240)
-
-local black = Instance.new("Frame")
-black.Size = UDim2.fromScale(1, 1)
-black.BackgroundColor3 = Color3.new(0, 0, 0)
-black.BorderSizePixel = 0
-black.ZIndex = 0
-black.Parent = gui
-
-local function make(class, props, par)
-    local o = Instance.new(class)
-    for k, v in pairs(props) do o[k] = v end
-    o.Parent = par
-    if class ~= "UIStroke" and class ~= "UICorner" then
-        Instance.new("UICorner", o).CornerRadius = UDim.new(0, 8)
-    end
-    return o
-end
-
-local main = make("Frame", {
-    Size = UDim2.fromOffset(180, 164), Position = UDim2.new(0, 12, 0.2, 0),
-    BackgroundColor3 = BG, BorderSizePixel = 0, ZIndex = 2,
-    Active = true, Draggable = true,
-}, gui)
-make("UIStroke", { Color = NEON, Transparency = 0.4 }, main)
-
-local function button(y, h, par, cb)
-    local b = make("TextButton", {
-        Size = UDim2.new(1, -16, 0, h), Position = UDim2.fromOffset(8, y),
-        BackgroundColor3 = PANEL, BorderSizePixel = 0, TextColor3 = TEXT,
-        Font = Enum.Font.GothamBold, TextSize = 12,
-    }, par)
-    b.Activated:Connect(cb)
-    return b
-end
-
-local status = make("TextLabel", {
-    Size = UDim2.new(1, -48, 0, 32), Position = UDim2.fromOffset(10, 2),
-    BackgroundTransparency = 1, TextColor3 = NEON,
-    Font = Enum.Font.GothamBold, TextSize = 11,
-    TextXAlignment = Enum.TextXAlignment.Left, Text = "YantoBoost",
-}, main)
-
-local pill = make("TextButton", {
-    Size = UDim2.fromOffset(36, 36), Position = UDim2.new(0, 12, 0.2, 0),
-    BackgroundColor3 = BG, TextColor3 = NEON, Text = "⚡",
-    TextSize = 18, Visible = false, ZIndex = 2,
-}, gui)
-
-local minBtn = button(6, 24, main, function()
-    main.Visible = false
-    pill.Position = main.Position
-    pill.Visible = true
-end)
-minBtn.Size = UDim2.fromOffset(28, 24)
-minBtn.Position = UDim2.new(1, -36, 0, 6)
-minBtn.Text = "–"
-pill.Activated:Connect(function()
-    pill.Visible = false
-    main.Visible = true
-end)
-
-local layarBtn, fpsBtn, playerBtn
-
+local lihat = false
 local function render()
-    pcall(function() RS:Set3DRenderingEnabled(not CFG.LAYAR_MATI) end)
-    black.Visible = CFG.LAYAR_MATI
-    capFps(CFG.FPS)
-    layarBtn.Text = CFG.LAYAR_MATI and "Layar 3D: MATI" or "Layar 3D: NYALA"
-    fpsBtn.Text = "FPS cap: " .. CFG.FPS
-    playerBtn.Text = CFG.HAPUS_PLAYER and "Hapus player: ON" or "Hapus player: OFF"
+    pcall(function() RS:Set3DRenderingEnabled(lihat) end)
+    btn.Text = lihat and "3D: ON" or "3D: OFF"
 end
-
-layarBtn = button(38, 36, main, function()
-    CFG.LAYAR_MATI = not CFG.LAYAR_MATI
-    render()
-end)
-fpsBtn = button(80, 36, main, function()
-    local nextFps = { [5] = 10, [10] = 15, [15] = 30, [30] = 5 }
-    CFG.FPS = nextFps[CFG.FPS] or 10
-    render()
-end)
-playerBtn = button(122, 34, main, function()
-    CFG.HAPUS_PLAYER = not CFG.HAPUS_PLAYER
-    if CFG.HAPUS_PLAYER then
-        for _, plr in ipairs(Players:GetPlayers()) do
-            if plr ~= LP and plr.Character then buang(plr.Character) end
-        end
-    end
-    render()
-end)
+btn.Activated:Connect(function() lihat = not lihat; render() end)
 render()
 
--- monitor RAM, update tiap 5 detik (tanpa loop per-frame)
-task.spawn(function()
-    local stats = game:GetService("Stats")
-    while alive do
-        pcall(function()
-            status.Text = "⚡ v1.4\nRAM: " .. math.floor(stats:GetTotalMemoryUsageMb()) .. " MB"
-        end)
-        task.wait(5)
+local function strip(d)
+    if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then
+        d.Enabled = false
+    elseif d:IsA("Sound") then
+        d.Volume, d.SoundId = 0, ""
+    elseif d:IsA("Decal") then
+        d.Texture = ""
+    elseif d:IsA("MeshPart") then
+        d.TextureID = ""
+    elseif d:IsA("SurfaceAppearance") then
+        d:Destroy()
     end
-end)
+end
+if SAPU then
+    task.spawn(function()
+        task.wait(math.random(5, 30))
+        for i, d in ipairs(workspace:GetDescendants()) do
+            pcall(strip, d)
+            if i % 200 == 0 then task.wait() end
+        end
+    end)
+end
+
+if HAPUS_PLAYER then
+    local function buang(c)
+        task.delay(1, function() pcall(function() c:Destroy() end) end)
+    end
+    local function pantau(p)
+        if p == LP then return end
+        hook(p.CharacterAdded, buang)
+        if p.Character then buang(p.Character) end
+    end
+    hook(Players.PlayerAdded, pantau)
+    for _, p in ipairs(Players:GetPlayers()) do pantau(p) end
+end
+
+-- ========== WEBHOOK ==========
+local URL  = env.WEBHOOK
+local send = request or http_request
+
+local function kirim(teks)
+    pcall(send, {
+        Url = URL, Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = Http:JSONEncode({ content = "**" .. LP.Name .. "** | " .. teks }),
+    })
+end
+
+local function bacaStrength()
+    for _, d in ipairs(LP:GetDescendants()) do
+        if d:IsA("ValueBase") and d.Name:lower():find("strength") then
+            return d.Value
+        end
+    end
+    for nama, nilai in pairs(LP:GetAttributes()) do
+        if nama:lower():find("strength") then return nilai end
+    end
+end
+
+if URL and send then
+    hook(game:GetService("GuiService").ErrorMessageChanged, function(msg)
+        if msg ~= "" then kirim("KELUAR: " .. msg) end
+    end)
+    task.spawn(function()
+        local lama = bacaStrength()
+        kirim("mulai dipantau | Strength: " .. tostring(lama))
+        while true do
+            task.wait(MENIT * 60)
+            if env.__YantoHook ~= id then break end
+            local baru = bacaStrength()
+            if baru == nil then
+                kirim("Strength tidak ketemu")
+            elseif baru ~= lama then
+                kirim("TRAINING (" .. tostring(lama) .. " > " .. tostring(baru) .. ")")
+            else
+                kirim("TIDAK TRAINING (tetap " .. tostring(baru) .. ")")
+            end
+            lama = baru
+        end
+    end)
+else
+    warn("[YantoBoost] webhook mati: WEBHOOK kosong / request tidak didukung")
+end
 
 env.__YantoBoostCleanup = function()
-    alive = false
+    env.__YantoHook = nil
     for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
     pcall(function() RS:Set3DRenderingEnabled(true) end)
-    capFps(60)
     gui:Destroy()
     env.__YantoBoostCleanup = nil
 end
 
-print("[YantoBoost v1.4] aktif")
+print("[YantoBoost v1.6] aktif")
